@@ -20,8 +20,18 @@ impl TwoFloat {
     /// Creates a `TwoFloat` from normalized components where `hi` is the
     /// rounded `f64` value of `hi + lo`.
     #[inline]
-    const fn new(hi: f64, lo: f64) -> Self {
+    pub(crate) const fn new(hi: f64, lo: f64) -> Self {
         Self { hi, lo }
+    }
+
+    /// Dekker's `FastTwoSum`: exact `x + y` as `hi + lo` when `|x| >= |y|`.
+    #[inline]
+    pub(crate) const fn fast_add(x: f64, y: f64) -> Self {
+        let sum = x + y;
+        Self {
+            hi: sum,
+            lo: y - (sum - x),
+        }
     }
 
     /// Returns the high component without applying the correction in `lo`.

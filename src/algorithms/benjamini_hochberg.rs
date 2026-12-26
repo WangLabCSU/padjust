@@ -1,106 +1,39 @@
-use crate::two_float::TwoFloat;
 use crate::utils::apply_sorted_iter;
 use crate::{Error, Float};
 
-use super::{
-    fused_scale, is_large_usize, min_non_nan, upper_bound, usize_to_f64, usize_to_two_float,
-};
+use super::{is_large_usize, min_non_nan, scale_ratio_u64, upper_bound, usize_to_f64};
 
 pub(crate) fn benjamini_hochberg<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
 where
     T: Float + 'a,
     I: Iterator<Item = &'a mut T>,
 {
-    apply_sorted_iter(iter, explicit_n, |slots, n| {
-        benjamini_hochberg_scale(slots, n.into(), 1.0);
-    })
+    apply_sorted_iter(iter, explicit_n, benjamini_hochberg_sorted)
 }
 
-/// Reverse cumulative minimum of `(p * scale) / rank`, capped at `initial_min`.
-/// Shared by BH (`scale = n`, `cap = 1`), BY (`scale = H_n * n`, `cap = 1`),
-/// and Storey's q-value (`scale = pi0 * n`, `cap = pi0`).
-pub(super) fn benjamini_hochberg_scale<T: Float>(
-    slots: &mut [&mut T],
-    scale: TwoFloat,
-    initial_min: f64,
-) {
-    benjamini_hochberg_ratio::<T, true>(slots, scale, TwoFloat::ONE, initial_min);
-}
-
-/// Reverse cumulative minimum of `(p * scale) / (denom_scale * rank)`, capped at
-/// `initial_min`. Keeping `denom_scale` in the denominator avoids an intermediate
-/// division when `scale = w` and `denom_scale = 1 - lambda`.
-pub(super) fn benjamini_hochberg_ratio<T: Float, const UNIT_DENOM: bool>(
-    slots: &mut [&mut T],
-    scale: TwoFloat,
-    denom_scale: TwoFloat,
-    initial_min: f64,
-) {
-    #[cold]
-    fn benjamini_hochberg_ratio_large_cold<T: Float, const UNIT_DENOM: bool>(
-        slots: &mut [&mut T],
-        scale: TwoFloat,
-        denom_scale: TwoFloat,
-        initial_min: f64,
-    ) {
-        benjamini_hochberg_ratio_impl::<T, true, UNIT_DENOM>(
-            slots,
-            scale,
-            denom_scale,
-            initial_min,
-        );
-    }
-
+pub(super) fn benjamini_hochberg_sorted<T: Float>(slots: &mut [&mut T], n: usize) {
     if slots.last().is_none_or(|s| **s == T::ZERO) {
         return;
     }
-
-    if is_large_usize(slots.len()) {
-        benjamini_hochberg_ratio_large_cold::<T, UNIT_DENOM>(
-            slots,
-            scale,
-            denom_scale,
-            initial_min,
-        );
+    if is_large_usize(n) {
+        benjamini_hochberg_impl::<T, true>(slots, n);
     } else {
-        benjamini_hochberg_ratio_impl::<T, false, UNIT_DENOM>(
-            slots,
-            scale,
-            denom_scale,
-            initial_min,
-        );
+        benjamini_hochberg_impl::<T, false>(slots, n);
     }
 }
 
-fn benjamini_hochberg_ratio_impl<T: Float, const LARGE: bool, const UNIT_DENOM: bool>(
-    slots: &mut [&mut T],
-    scale: TwoFloat,
-    denom_scale: TwoFloat,
-    mut running_min: f64,
-) {
+fn benjamini_hochberg_impl<T: Float, const LARGE: bool>(slots: &mut [&mut T], n: usize) {
+    let nf = usize_to_f64::<LARGE>(n);
     let lp = slots.len();
-    let mut bound = upper_bound(if UNIT_DENOM {
-        running_min
-    } else {
-        running_min * denom_scale.hi()
-    });
+    let mut running_min = 1.0_f64;
+    let mut bound = upper_bound(running_min);
     for (step, slot) in slots.iter_mut().rev().enumerate() {
         if running_min > 0.0_f64 {
             let rank = lp - step;
             let p: f64 = (**slot).into();
-            if p * scale.hi() <= bound * usize_to_f64::<LARGE>(rank) {
-                let rank_tf = usize_to_two_float::<LARGE>(rank);
-                let denom = if UNIT_DENOM {
-                    rank_tf
-                } else {
-                    denom_scale * rank_tf
-                };
-                running_min = min_non_nan(running_min, fused_scale(p, scale, denom));
-                bound = upper_bound(if UNIT_DENOM {
-                    running_min
-                } else {
-                    running_min * denom_scale.hi()
-                });
+            if p * nf <= bound * usize_to_f64::<LARGE>(rank) {
+                running_min = min_non_nan(running_min, scale_ratio_u64::<LARGE>(p, n, rank));
+                bound = upper_bound(running_min);
             }
         }
         **slot = T::from_f64(running_min);
@@ -148,10 +81,21 @@ mod tests {
     }
 
     #[test]
-    fn bh_rounds_rational_scaling_once_in_f64() {
-        // Rounding `7.0 / 3.0` before multiplying by `p[2]` gives the next larger f64.
-        let mut p = [0.001_f64, 0.01, 0.094_732_603_048_299_67];
+    fn bh_rounds_single_quotient_exactly_at_midpoint() {
+        // Exact `(0.9771689497716894_f64 * 219) / 214 == 1 - 2^-54` (rounds to even 1.0).
+        let mut p = [0.0_f64; 214];
+        p[213] = 0.977_168_949_771_689_4;
+        benjamini_hochberg(p.iter_mut(), Some(219)).expect("valid p-values");
+        assert_eq!(p[213].to_bits(), 1.0_f64.to_bits());
+    }
+
+    #[test]
+    fn bh_avoids_double_rounding_on_non_binary_rank() {
+        // Exact `7 * p / 3` rounds differently from `(7.0 / 3.0) * p`.
+        let p_val = 0.094_732_603_048_299_67_f64;
+        let mut p = [0.001_f64, 0.01, p_val];
         benjamini_hochberg(p.iter_mut(), Some(7)).expect("valid p-values");
-        assert_eq!(p[2].to_bits(), 0.221_042_740_446_032_56_f64.to_bits());
+        let exact = crate::exact::round_mul_div_u64(p_val, 7, 3, crate::exact::TieBreak::ToEven);
+        assert_eq!(p[2].to_bits(), exact.to_bits());
     }
 }

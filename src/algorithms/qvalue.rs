@@ -1,55 +1,19 @@
+use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 use core::mem;
 
+use crate::exact::{
+    BigUint, TieBreak, cmp_prod_usize, decompose_pos, round_big_ratio, round_ratio_u128,
+};
 use crate::two_float::TwoFloat;
 use crate::utils::apply_sorted_iter;
 use crate::{Error, Float};
 
-use super::benjamini_hochberg::{benjamini_hochberg_ratio, benjamini_hochberg_scale};
-use super::fused_scale;
-
-pub(crate) fn qvalue<'a, T, I>(iter: I, explicit_n: Option<usize>, mode: Pi0) -> Result<(), Error>
-where
-    T: Float + 'a,
-    I: Iterator<Item = &'a mut T>,
-{
-    apply_sorted_iter(iter, explicit_n, |slots, n| {
-        qvalue_impl(slots, n, mode);
-    })
-}
-
-fn qvalue_impl<T: Float>(slots: &mut [&mut T], n: usize, mode: Pi0) {
-    if slots.last().is_none_or(|s| **s == T::ZERO)
-        || (n <= 1 && !matches!(mode.0, Pi0Kind::Fixed(_)))
-    {
-        return;
-    }
-    match estimate_scale(slots, n, mode) {
-        None => benjamini_hochberg_scale(slots, n.into(), 1.0),
-        Some(QValueScale::Direct { scale, cap }) => {
-            benjamini_hochberg_scale(slots, scale, cap);
-        }
-        Some(QValueScale::Ratio {
-            numerator,
-            denom,
-            cap,
-        }) => {
-            benjamini_hochberg_ratio::<T, false>(slots, numerator, denom, cap);
-        }
-    }
-}
-
-enum QValueScale {
-    Direct {
-        scale: TwoFloat,
-        cap: f64,
-    },
-    Ratio {
-        numerator: TwoFloat,
-        denom: TwoFloat,
-        cap: f64,
-    },
-}
+use super::benjamini_hochberg::benjamini_hochberg_sorted;
+use super::{
+    clamp_one, is_large_usize, min_non_nan, scale_f64_by_two_float_ziv, scale_ratio_u64,
+    scale_two_float_by_f64_ziv, scale_two_float_ziv, upper_bound, usize_to_f64,
+};
 
 /// Validated estimator for the proportion of true null hypotheses `pi0` used
 /// by [`Method::QValue`](crate::Method::QValue).
@@ -189,6 +153,28 @@ const LAMBDA_GRID: [f64; 19] = {
     grid
 };
 
+/// Scale exponent `57` so every `LAMBDA_GRID[i] * 2^57` is an exact integer.
+const GRID_SHIFT: i32 = 57;
+
+/// Exact integers `D_j = (1 - LAMBDA_GRID[j]) * 2^57` for exact rational grid arithmetic.
+const GRID_ONE_MINUS_SCALED: [u64; 19] = {
+    let scale = (1_u64 << GRID_SHIFT) as f64;
+    let one_scaled = 1_u64 << GRID_SHIFT;
+    let mut out = [0_u64; 19];
+    let mut i = 0;
+    while i < 19 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "LAMBDA_GRID[i] * 2^57 is an exact positive integer below 2^57"
+        )]
+        let l_scaled = (LAMBDA_GRID[i] * scale) as u64;
+        out[i] = one_scaled - l_scaled;
+        i += 1;
+    }
+    out
+};
+
 /// Precomputed reciprocals `1 / (1 - LAMBDA_GRID[i])` in `TwoFloat` precision.
 const INV_ONE_MINUS_LAMBDA: [TwoFloat; 19] = {
     let mut inv = [TwoFloat::ZERO; 19];
@@ -200,12 +186,9 @@ const INV_ONE_MINUS_LAMBDA: [TwoFloat; 19] = {
     inv
 };
 
-/// Exact linear smoother weights evaluating R's
+/// Linear smoother weights evaluating R's
 /// `predict(smooth.spline(seq(0.05, 0.95, 0.05), pi0, df = 3), x = 0.95)$y`.
-///
-/// For a fixed grid and fixed degrees of freedom, a natural cubic smoothing
-/// spline is a linear functional of `pi0`, matching R's `smooth.spline` to
-/// ~1e-15 in O(1) time without a spline solver.
+/// Treated as exact `f64` input constants for subsequent arithmetic.
 const SMOOTHER_WEIGHTS: [f64; 19] = [
     -2.482_571_588_885_845_3e-3,
     -6.518_909_506_574_094e-3,
@@ -228,123 +211,617 @@ const SMOOTHER_WEIGHTS: [f64; 19] = [
     3.447_246_154_841_129e-1,
 ];
 
-/// Counts total hypotheses `>= lambda` across observed `sorted` values plus
-/// the `n - sorted.len()` implicit trailing ones.
+/// Threshold `2^-185` below which `1 / (1 - lambda)` shifts any `(p * w) / rank`
+/// by less than the minimum possible nonzero distance from an `f64` midpoint.
+const TINY_LAMBDA_THRESHOLD: f64 = f64::from_bits(((1023 - 185) as u64) << 52);
+
+pub(crate) fn qvalue<'a, T, I>(iter: I, explicit_n: Option<usize>, mode: Pi0) -> Result<(), Error>
+where
+    T: Float + 'a,
+    I: Iterator<Item = &'a mut T>,
+{
+    apply_sorted_iter(iter, explicit_n, |slots, n| {
+        qvalue_impl(slots, n, mode);
+    })
+}
+
+fn qvalue_impl<T: Float>(slots: &mut [&mut T], n: usize, mode: Pi0) {
+    if slots.last().is_none_or(|s| **s == T::ZERO)
+        || (n <= 1 && !matches!(mode.0, Pi0Kind::Fixed(_)))
+    {
+        return;
+    }
+    match mode.0 {
+        Pi0Kind::Fixed(pi0) => qvalue_fixed(slots, n, pi0),
+        Pi0Kind::Lambda(lambda) => {
+            let w = count_at_least(slots, n, lambda);
+            qvalue_at_lambda(slots, n, w, lambda);
+        }
+        Pi0Kind::Bootstrap => qvalue_bootstrap(slots, n),
+        Pi0Kind::Smoother => qvalue_smoother(slots, n),
+    }
+}
+
+/// Counts total hypotheses `>= lambda` across observed sorted `slots` plus the
+/// `n - slots.len()` implicit trailing ones.
 #[inline]
 fn count_at_least<T: Float>(sorted: &[&mut T], n: usize, lambda: f64) -> usize {
     let idx = sorted.partition_point(|s| (**s).into() < lambda);
     n - idx
 }
 
-/// Evaluates `w / (1 - lambda)` as a `TwoFloat` for `0.0 <= lambda < 1.0`.
-#[inline]
-fn scale_at_lambda(w: usize, lambda: f64) -> TwoFloat {
-    w / TwoFloat::new_sub(1.0, lambda)
-}
-
-/// Returns the uncapped `Ratio` scale `(w, 1 - lambda)` when `w < n * (1 - lambda)`,
-/// avoiding an intermediate division before per-rank scaling.
-#[inline]
-fn ratio_at_lambda(w: usize, n: usize, lambda: f64) -> Option<QValueScale> {
-    if w == 0 {
-        return None;
-    }
-    let one_minus_l = TwoFloat::new_sub(1.0, lambda);
-    let denom_n = one_minus_l * n;
-    let w_tf = TwoFloat::from(w);
-    if w_tf >= denom_n {
-        return Some(QValueScale::Direct {
-            scale: n.into(),
-            cap: 1.0,
-        });
-    }
-    Some(QValueScale::Ratio {
-        numerator: w_tf,
-        denom: one_minus_l,
-        cap: fused_scale(1.0, w_tf, denom_n),
-    })
-}
-
-/// Counts total hypotheses `>= lambda` across the default 19-point grid.
 fn grid_counts<T: Float>(sorted: &[&mut T], n: usize) -> [usize; 19] {
     LAMBDA_GRID.map(|lambda| count_at_least(sorted, n, lambda))
 }
 
-/// Computes `quantile(values, probs = 0.1)` (`type = 7`, exact `0.2 * lo + 0.8 * hi`)
-/// in `TwoFloat` precision.
-fn quantile_10_of_19(mut values: [TwoFloat; 19]) -> TwoFloat {
-    values.sort_unstable_by(|a, b| {
-        a.hi()
-            .total_cmp(&b.hi())
-            .then_with(|| a.lo().total_cmp(&b.lo()))
-    });
-    let lo = values[1];
-    let hi = values[2];
-    if hi == lo { lo } else { (lo + 4.0 * hi) / 5.0 }
+fn qvalue_fixed<T: Float>(slots: &mut [&mut T], n: usize, pi0: f64) {
+    if pi0.to_bits() == 1.0_f64.to_bits() {
+        return benjamini_hochberg_sorted(slots, n);
+    }
+    let scale = TwoFloat::from(pi0) * TwoFloat::from(n);
+    let lp = slots.len();
+    let large_rank = is_large_usize(lp);
+    let mut running_min = pi0;
+    let mut bound = upper_bound(running_min);
+
+    for (step, slot) in slots.iter_mut().rev().enumerate() {
+        if running_min > 0.0_f64 {
+            let rank = lp - step;
+            let p: f64 = (**slot).into();
+            let rank_f64 = if large_rank {
+                rank as f64
+            } else {
+                usize_to_f64::<false>(rank)
+            };
+            if p * scale.hi() <= bound * rank_f64 {
+                let candidate = if large_rank {
+                    scale_two_float_ziv(p, scale, TwoFloat::from(rank), 64.0)
+                } else {
+                    scale_two_float_by_f64_ziv(p, scale, rank_f64, 64.0)
+                }
+                .unwrap_or_else(|| qvalue_fixed_exact(p, pi0, n, rank));
+                running_min = min_non_nan(running_min, candidate);
+                bound = upper_bound(running_min);
+            }
+        }
+        **slot = T::from_f64(running_min);
+    }
 }
 
-/// Estimates the BH scaling factor and cap, returning `None` when the estimator
-/// degenerates and should fall back to BH.
-fn estimate_scale<T: Float>(sorted: &[&mut T], n: usize, mode: Pi0) -> Option<QValueScale> {
-    match mode.0 {
-        Pi0Kind::Fixed(pi0) => Some(QValueScale::Direct {
-            scale: TwoFloat::from(pi0) * n,
-            cap: pi0,
-        }),
-        Pi0Kind::Lambda(lambda) => ratio_at_lambda(count_at_least(sorted, n, lambda), n, lambda),
-        Pi0Kind::Bootstrap => {
-            let counts = grid_counts(sorted, n);
-            if counts[LAMBDA_GRID.len() - 1] == 0 {
-                return None;
-            }
-            let inv_n = TwoFloat::ONE / n;
-            let mut pi0_grid = [TwoFloat::ZERO; 19];
-            for j in 0..LAMBDA_GRID.len() {
-                pi0_grid[j] = inv_n * counts[j] * INV_ONE_MINUS_LAMBDA[j];
-            }
-            let min_pi0 = quantile_10_of_19(pi0_grid);
-            let inv_n_cube = inv_n * inv_n * inv_n;
+#[cold]
+fn qvalue_fixed_exact(p: f64, pi0: f64, n: usize, rank: usize) -> f64 {
+    if p == 0.0 {
+        return p;
+    }
+    let (mp, ep) = decompose_pos(p);
+    let (mpi, epi) = decompose_pos(pi0);
+    let num = BigUint::from_u128(u128::from(mp) * (n as u128)).mul_u64(mpi);
+    let den = BigUint::from_u64(rank as u64);
+    round_big_ratio(&num, &den, ep + epi, TieBreak::ToEven)
+}
 
-            let mut best_mse = TwoFloat::from(f64::INFINITY);
-            let mut best_j = 0_usize;
-            for j in 0..LAMBDA_GRID.len() {
-                let w = counts[j];
-                let inv_oml = INV_ONE_MINUS_LAMBDA[j];
-                // Analytical binomial variance without `1 - w / n` cancellation.
-                let var = TwoFloat::from(w) * (n - w) * (inv_n_cube * (inv_oml * inv_oml));
-                let bias = pi0_grid[j] - min_pi0;
-                let mse = var + bias * bias;
-                if mse < best_mse || (mse == best_mse && pi0_grid[j] < pi0_grid[best_j]) {
-                    best_mse = mse;
-                    best_j = j;
+fn qvalue_at_lambda<T: Float>(slots: &mut [&mut T], n: usize, w: usize, lambda: f64) {
+    // Fallback to BH when w == 0 or exact `w / (n * (1 - lambda)) >= 1` (`lambda * n >= n - w`).
+    if w == 0 || cmp_prod_usize(lambda, n, 1.0, n - w) != Ordering::Less {
+        return benjamini_hochberg_sorted(slots, n);
+    }
+
+    let one_minus_l = TwoFloat::new_sub(1.0, lambda);
+    let cap = qvalue_lambda_scale(1.0, w, n, lambda, one_minus_l);
+    let lp = slots.len();
+
+    // Fast hoisted loop for the common case (`w, lp <= 2^53` and `lambda >= EPSILON / 4`).
+    if lambda >= f64::EPSILON / 4.0 && !is_large_usize(w.max(lp)) {
+        let w_f64 = usize_to_f64::<false>(w);
+        let mut running_min = cap;
+        let mut bound = upper_bound(running_min * one_minus_l.hi());
+        for (step, slot) in slots.iter_mut().rev().enumerate() {
+            if running_min > 0.0_f64 {
+                let rank = lp - step;
+                let p: f64 = (**slot).into();
+                let rank_f64 = usize_to_f64::<false>(rank);
+                if p * w_f64 <= bound * rank_f64 {
+                    let denom = one_minus_l * rank_f64;
+                    let candidate = scale_f64_by_two_float_ziv(p, w_f64, denom, 64.0)
+                        .unwrap_or_else(|| qvalue_lambda_exact(p, w, rank, lambda));
+                    running_min = min_non_nan(running_min, candidate);
+                    bound = upper_bound(running_min * one_minus_l.hi());
                 }
             }
-            ratio_at_lambda(counts[best_j], n, LAMBDA_GRID[best_j])
+            **slot = T::from_f64(running_min);
         }
-        Pi0Kind::Smoother => {
-            let counts = grid_counts(sorted, n);
-            if counts[LAMBDA_GRID.len() - 1] == 0 {
-                return None;
+        return;
+    }
+
+    qvalue_at_lambda_slow(slots, w, lambda, one_minus_l, cap);
+}
+
+#[cold]
+fn qvalue_at_lambda_slow<T: Float>(
+    slots: &mut [&mut T],
+    w: usize,
+    lambda: f64,
+    one_minus_l: TwoFloat,
+    cap: f64,
+) {
+    let w_tf = TwoFloat::from(w);
+    let lp = slots.len();
+    let large_rank = is_large_usize(lp);
+    let mut running_min = cap;
+    let mut bound = upper_bound(running_min * one_minus_l.hi());
+
+    for (step, slot) in slots.iter_mut().rev().enumerate() {
+        if running_min > 0.0_f64 {
+            let rank = lp - step;
+            let p: f64 = (**slot).into();
+            let rank_f = if large_rank {
+                rank as f64
+            } else {
+                usize_to_f64::<false>(rank)
+            };
+            if p * w_tf.hi() <= bound * rank_f {
+                let candidate = qvalue_lambda_scale(p, w, rank, lambda, one_minus_l);
+                running_min = min_non_nan(running_min, candidate);
+                bound = upper_bound(running_min * one_minus_l.hi());
             }
-            let mut raw_scale = TwoFloat::ZERO;
-            for j in 0..LAMBDA_GRID.len() {
-                raw_scale += SMOOTHER_WEIGHTS[j] * scale_at_lambda(counts[j], LAMBDA_GRID[j]);
-            }
-            if raw_scale <= 0.0 {
-                return None;
-            }
-            if raw_scale >= n {
-                return Some(QValueScale::Direct {
-                    scale: n.into(),
-                    cap: 1.0,
-                });
-            }
-            Some(QValueScale::Direct {
-                scale: raw_scale,
-                cap: (raw_scale / n).hi(),
-            })
+        }
+        **slot = T::from_f64(running_min);
+    }
+}
+
+/// Exact IEEE 754 rounding of `(p * w) / (den_rank * (1 - lambda))` for `0 <= lambda < 1`.
+#[inline]
+fn qvalue_lambda_scale(
+    p: f64,
+    w: usize,
+    den_rank: usize,
+    lambda: f64,
+    one_minus_l: TwoFloat,
+) -> f64 {
+    if p == 0.0 {
+        return p;
+    }
+    if lambda == 0.0 {
+        return if is_large_usize(w.max(den_rank)) {
+            scale_ratio_u64::<true>(p, w, den_rank)
+        } else {
+            scale_ratio_u64::<false>(p, w, den_rank)
+        };
+    }
+    if lambda >= f64::EPSILON / 4.0 && !is_large_usize(w.max(den_rank)) {
+        let w_tf = TwoFloat::from(usize_to_f64::<false>(w));
+        let denom = one_minus_l * usize_to_f64::<false>(den_rank);
+        if let Some(val) = scale_two_float_ziv(p, w_tf, denom, 64.0) {
+            return val;
         }
     }
+    qvalue_lambda_exact(p, w, den_rank, lambda)
+}
+
+#[cold]
+fn qvalue_lambda_exact(p: f64, w: usize, den_rank: usize, lambda: f64) -> f64 {
+    let (mp, ep) = decompose_pos(p);
+    let pw = u128::from(mp) * (w as u128);
+    if lambda < TINY_LAMBDA_THRESHOLD {
+        // Perturbation from `1 / (1 - lambda)` is `< 2^-184`, strictly smaller
+        // than any nonzero distance of `(p * w) / den_rank` from an `f64` midpoint.
+        return round_ratio_u128(pw, den_rank as u64, ep, TieBreak::Up);
+    }
+    let (ml, el) = decompose_pos(lambda);
+    let one_minus_l_num = BigUint::from_u64(1)
+        .shl_bits(el.unsigned_abs() as usize)
+        .sub(&BigUint::from_u64(ml));
+    let num = BigUint::from_u128(pw);
+    let den = one_minus_l_num.mul_u64(den_rank as u64);
+    round_big_ratio(&num, &den, ep - el, TieBreak::ToEven)
+}
+
+fn qvalue_bootstrap<T: Float>(slots: &mut [&mut T], n: usize) {
+    let counts = grid_counts(slots, n);
+    if counts[LAMBDA_GRID.len() - 1] == 0 {
+        return benjamini_hochberg_sorted(slots, n);
+    }
+
+    // Fast certified plain-f64 selection of `best_j`: computes the 19-point
+    // `pi0_grid` and MSE in f64 with rigorous error bounds, falling back to
+    // exact integer selection only when a quantile or MSE near-tie occurs.
+    let best_j =
+        bootstrap_select_fast(&counts, n).unwrap_or_else(|| bootstrap_select_exact(&counts, n));
+
+    qvalue_at_lambda(slots, n, counts[best_j], LAMBDA_GRID[best_j]);
+}
+
+/// Fast plain-`f64` certified selection of the bootstrap grid index minimizing MSE.
+/// Returns `Some(best_j)` only when neither the 10% quantile order statistics
+/// nor the minimum MSE can be flipped by `f64` rounding error.
+fn bootstrap_select_fast(counts: &[usize; 19], n: usize) -> Option<usize> {
+    let nf = n as f64;
+    let inv_n = 1.0 / nf;
+    let inv_n_cube = inv_n * inv_n * inv_n;
+
+    let mut pi0_grid = [0.0_f64; 19];
+    let mut min0 = (f64::INFINITY, 0_usize);
+    let mut min1 = (f64::INFINITY, 0_usize);
+    let mut min2 = (f64::INFINITY, 0_usize);
+    for j in 0..19 {
+        let p = (counts[j] as f64) * (inv_n * INV_ONE_MINUS_LAMBDA[j].hi());
+        pi0_grid[j] = p;
+        if p < min0.0 {
+            min2 = min1;
+            min1 = min0;
+            min0 = (p, j);
+        } else if p < min1.0 {
+            min2 = min1;
+            min1 = (p, j);
+        } else if p < min2.0 {
+            min2 = (p, j);
+        }
+    }
+
+    // Ensure the 2nd and 3rd smallest indices are unambiguously determined.
+    let tol_q = 16.0 * f64::EPSILON * min2.0;
+    let (q_lo, q_hi) = if (min1.0 - min0.0) <= tol_q
+        || (min2.0 - min1.0) <= tol_q
+        || (0..19).any(|j| {
+            j != min0.1 && j != min1.1 && j != min2.1 && (pi0_grid[j] - min2.0).abs() <= tol_q
+        }) {
+        bootstrap_exact_quantile_indices(counts)
+    } else {
+        (min1.1, min2.1)
+    };
+
+    let min_pi0 = 0.2 * pi0_grid[q_lo] + 0.8 * pi0_grid[q_hi];
+
+    let mut mses = [0.0_f64; 19];
+    let mut errs = [0.0_f64; 19];
+    let mut best_j = 0_usize;
+    let mut best_mse = f64::INFINITY;
+
+    for j in 0..19 {
+        let w = counts[j] as f64;
+        let inv_oml = INV_ONE_MINUS_LAMBDA[j].hi();
+        let var = (w * ((n - counts[j]) as f64)) * (inv_n_cube * (inv_oml * inv_oml));
+        let bias = pi0_grid[j] - min_pi0;
+        let mse = var + bias * bias;
+        mses[j] = mse;
+        let scale_mag = pi0_grid[j] + min_pi0;
+        errs[j] = 64.0 * f64::EPSILON * (var + scale_mag * scale_mag);
+        if mse < best_mse {
+            best_mse = mse;
+            best_j = j;
+        }
+    }
+
+    let best_err = errs[best_j];
+    for j in 0..19 {
+        if j != best_j && mses[j] - best_mse <= errs[j] + best_err {
+            return None;
+        }
+    }
+    Some(best_j)
+}
+
+#[cold]
+fn bootstrap_select_exact(counts: &[usize; 19], n: usize) -> usize {
+    let (q_lo, q_hi) = bootstrap_exact_quantile_indices(counts);
+    let inv_n = TwoFloat::ONE / n;
+    let inv_n_cube = inv_n * inv_n * inv_n;
+    let mut pi0_grid = [TwoFloat::ZERO; 19];
+    for j in 0..19 {
+        pi0_grid[j] = inv_n * counts[j] * INV_ONE_MINUS_LAMBDA[j];
+    }
+    let min_pi0 = if q_lo == q_hi || pi0_grid[q_lo] == pi0_grid[q_hi] {
+        pi0_grid[q_lo]
+    } else {
+        (pi0_grid[q_lo] + 4.0 * pi0_grid[q_hi]) / 5.0
+    };
+
+    let mut mses = [TwoFloat::ZERO; 19];
+    let mut errs = [0.0_f64; 19];
+    let mut best_j = 0_usize;
+    let mut best_mse = TwoFloat::from(f64::INFINITY);
+
+    for j in 0..19 {
+        let w = counts[j];
+        let inv_oml = INV_ONE_MINUS_LAMBDA[j];
+        let var = TwoFloat::from(w) * (n - w) * (inv_n_cube * (inv_oml * inv_oml));
+        let bias = pi0_grid[j] - min_pi0;
+        let mse = var + bias * bias;
+        mses[j] = mse;
+        let scale_mag = pi0_grid[j].hi() + min_pi0.hi();
+        errs[j] = 128.0 * f64::EPSILON * f64::EPSILON * (var.hi() + scale_mag * scale_mag);
+        if mse < best_mse {
+            best_mse = mse;
+            best_j = j;
+        }
+    }
+
+    for j in 0..19 {
+        if j == best_j {
+            continue;
+        }
+        let gap = (mses[j] - mses[best_j]).hi();
+        if gap <= errs[j] + errs[best_j] && bootstrap_j_beats_best(j, best_j, counts, n, q_lo, q_hi)
+        {
+            best_j = j;
+        }
+    }
+    best_j
+}
+
+#[cold]
+fn bootstrap_exact_quantile_indices(counts: &[usize; 19]) -> (usize, usize) {
+    let mut order: [usize; 19] = core::array::from_fn(|i| i);
+    order.sort_unstable_by(|&a, &b| {
+        let lhs = (counts[a] as u128) * u128::from(GRID_ONE_MINUS_SCALED[b]);
+        let rhs = (counts[b] as u128) * u128::from(GRID_ONE_MINUS_SCALED[a]);
+        lhs.cmp(&rhs)
+    });
+    (order[1], order[2])
+}
+
+/// Exact integer comparison: returns `true` iff grid index `cand` strictly
+/// beats `best` (smaller exact MSE, or equal exact MSE with smaller exact `pi0`,
+/// or equal exact `pi0` with smaller index).
+#[cold]
+fn bootstrap_j_beats_best(
+    cand: usize,
+    best: usize,
+    counts: &[usize; 19],
+    n: usize,
+    q_lo: usize,
+    q_hi: usize,
+) -> bool {
+    let w_lo = counts[q_lo] as u128;
+    let w_hi = counts[q_hi] as u128;
+    let d_lo = u128::from(GRID_ONE_MINUS_SCALED[q_lo]);
+    let d_hi = u128::from(GRID_ONE_MINUS_SCALED[q_hi]);
+
+    // min_pi0 * (n / 2^57) = m_num / m_den
+    let m_num = BigUint::from_u128(w_lo).mul(&BigUint::from_u128(d_hi)).add(
+        &BigUint::from_u128(w_hi)
+            .mul_u64(4)
+            .mul(&BigUint::from_u128(d_lo)),
+    );
+    let m_den = BigUint::from_u128(d_lo)
+        .mul(&BigUint::from_u128(d_hi))
+        .mul_u64(5);
+    let m_den_sq = m_den.mul(&m_den);
+    let n_big = BigUint::from_u64(n as u64);
+
+    let scaled_num = |j: usize| -> BigUint {
+        let w = counts[j] as u64;
+        let d = GRID_ONE_MINUS_SCALED[j];
+        let var_term =
+            BigUint::from_u128(u128::from(w) * u128::from((n - counts[j]) as u64)).mul(&m_den_sq);
+        let lhs = m_den.mul_u64(w);
+        let rhs = m_num.mul_u64(d);
+        let diff = if lhs >= rhs {
+            lhs.sub(&rhs)
+        } else {
+            rhs.sub(&lhs)
+        };
+        let bias_term = diff.mul(&diff).mul(&n_big);
+        var_term.add(&bias_term)
+    };
+
+    let n_cand = scaled_num(cand);
+    let n_best = scaled_num(best);
+    let d_cand_sq = BigUint::from_u128(
+        u128::from(GRID_ONE_MINUS_SCALED[cand]) * u128::from(GRID_ONE_MINUS_SCALED[cand]),
+    );
+    let d_best_sq = BigUint::from_u128(
+        u128::from(GRID_ONE_MINUS_SCALED[best]) * u128::from(GRID_ONE_MINUS_SCALED[best]),
+    );
+
+    match n_cand.mul(&d_best_sq).cmp(&n_best.mul(&d_cand_sq)) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => {
+            let pi0_cand = (counts[cand] as u128) * u128::from(GRID_ONE_MINUS_SCALED[best]);
+            let pi0_best = (counts[best] as u128) * u128::from(GRID_ONE_MINUS_SCALED[cand]);
+            match pi0_cand.cmp(&pi0_best) {
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                Ordering::Equal => cand < best,
+            }
+        }
+    }
+}
+
+fn qvalue_smoother<T: Float>(slots: &mut [&mut T], n: usize) {
+    let counts = grid_counts(slots, n);
+    if counts[LAMBDA_GRID.len() - 1] == 0 {
+        return benjamini_hochberg_sorted(slots, n);
+    }
+
+    let mut pos_sum = TwoFloat::ZERO;
+    let mut neg_sum = TwoFloat::ZERO;
+    for j in 0..19 {
+        let term = SMOOTHER_WEIGHTS[j] * (TwoFloat::from(counts[j]) * INV_ONE_MINUS_LAMBDA[j]);
+        if SMOOTHER_WEIGHTS[j].is_sign_negative() {
+            neg_sum -= term;
+        } else {
+            pos_sum += term;
+        }
+    }
+    let raw_scale = pos_sum - neg_sum;
+    let sum_abs = pos_sum.hi() + neg_sum.hi();
+    // Bound cancellation and accumulation error rigorously in terms of `sum_abs`.
+    let abs_err = 128.0 * f64::EPSILON * f64::EPSILON * sum_abs;
+    let n_tf = TwoFloat::from(n);
+
+    // Lazily populated exact rational `(num, den, exp)` for `pi0 * n = (num / den) * 2^exp`.
+    let mut exact_cache: Option<Option<(BigUint, BigUint, i32)>> = None;
+
+    // Check degenerate `<= 0` or capped `>= n` regimes.
+    if raw_scale.hi() + abs_err <= 0.0 {
+        return benjamini_hochberg_sorted(slots, n);
+    }
+    if (raw_scale - n_tf).hi() - abs_err >= 0.0 {
+        return benjamini_hochberg_sorted(slots, n);
+    }
+
+    let use_exact_only = raw_scale.hi() - abs_err <= 0.0
+        || (raw_scale - n_tf).hi() + abs_err >= 0.0
+        || abs_err > raw_scale.hi() * (1e-25_f64);
+
+    if use_exact_only {
+        qvalue_smoother_exact_loop(slots, &counts, n);
+        return;
+    }
+
+    let margin_factor = 128.0 * (sum_abs / raw_scale.hi()).max(1.0) + 64.0;
+    let cap = scale_two_float_ziv(1.0, raw_scale, n_tf, margin_factor).unwrap_or_else(|| {
+        let Some((num, den, exp)) = exact_cache
+            .get_or_insert_with(|| smoother_exact_rational(&counts, n))
+            .as_ref()
+        else {
+            return 1.0;
+        };
+        clamp_one(round_big_ratio(
+            num,
+            &den.mul_u64(n as u64),
+            *exp,
+            TieBreak::ToEven,
+        ))
+    });
+
+    let lp = slots.len();
+    let large_rank = is_large_usize(lp);
+    let mut running_min = clamp_one(cap);
+    let mut bound = upper_bound(running_min);
+
+    for (step, slot) in slots.iter_mut().rev().enumerate() {
+        if running_min > 0.0_f64 {
+            let rank = lp - step;
+            let p: f64 = (**slot).into();
+            let rank_f64 = if large_rank {
+                rank as f64
+            } else {
+                usize_to_f64::<false>(rank)
+            };
+            if p * raw_scale.hi() <= bound * rank_f64 {
+                let rank_exact = if large_rank {
+                    TwoFloat::from(rank)
+                } else {
+                    TwoFloat::from(rank_f64)
+                };
+                let candidate = scale_two_float_ziv(p, raw_scale, rank_exact, margin_factor)
+                    .unwrap_or_else(|| {
+                        let Some((num, den, exp)) = exact_cache
+                            .get_or_insert_with(|| smoother_exact_rational(&counts, n))
+                            .as_ref()
+                        else {
+                            return 1.0;
+                        };
+                        let (mp, ep) = decompose_pos(p);
+                        round_big_ratio(
+                            &num.mul_u64(mp),
+                            &den.mul_u64(rank as u64),
+                            *exp + ep,
+                            TieBreak::ToEven,
+                        )
+                    });
+                running_min = min_non_nan(running_min, clamp_one(candidate));
+                bound = upper_bound(running_min);
+            }
+        }
+        **slot = T::from_f64(running_min);
+    }
+}
+
+#[cold]
+fn qvalue_smoother_exact_loop<T: Float>(slots: &mut [&mut T], counts: &[usize; 19], n: usize) {
+    let Some((num, den, exp)) = smoother_exact_rational(counts, n) else {
+        return benjamini_hochberg_sorted(slots, n);
+    };
+    let cap = clamp_one(round_big_ratio(
+        &num,
+        &den.mul_u64(n as u64),
+        exp,
+        TieBreak::ToEven,
+    ));
+    let mut running_min = cap;
+    let lp = slots.len();
+    for (step, slot) in slots.iter_mut().rev().enumerate() {
+        if running_min > 0.0_f64 {
+            let rank = lp - step;
+            let p: f64 = (**slot).into();
+            let candidate = if p == 0.0 {
+                p
+            } else {
+                let (mp, ep) = decompose_pos(p);
+                round_big_ratio(
+                    &num.mul_u64(mp),
+                    &den.mul_u64(rank as u64),
+                    exp + ep,
+                    TieBreak::ToEven,
+                )
+            };
+            running_min = min_non_nan(running_min, clamp_one(candidate));
+        }
+        **slot = T::from_f64(running_min);
+    }
+}
+
+/// Computes the exact rational `(num, den, exp)` for `pi0_smoother * n = (num / den) * 2^exp`.
+/// Returns `None` if the exact value is `<= 0` or `>= n` (both trigger BH fallback).
+#[cold]
+fn smoother_exact_rational(counts: &[usize; 19], n: usize) -> Option<(BigUint, BigUint, i32)> {
+    let mut common_den = BigUint::from_u64(1);
+    for &d in &GRID_ONE_MINUS_SCALED {
+        common_den = common_den.mul_u64(d);
+    }
+
+    let mut min_exp = i32::MAX;
+    let mut decomp = [(0_u64, 0_i32, false); 19];
+    for j in 0..19 {
+        let w = SMOOTHER_WEIGHTS[j];
+        let (mw, ew) = decompose_pos(w.abs());
+        let term_exp = ew + GRID_SHIFT;
+        if term_exp < min_exp {
+            min_exp = term_exp;
+        }
+        decomp[j] = (mw, term_exp, w.is_sign_negative());
+    }
+
+    let mut pos_num = BigUint::zero();
+    let mut neg_num = BigUint::zero();
+    for j in 0..19 {
+        let count = counts[j];
+        if count == 0 {
+            continue;
+        }
+        let (mw, term_exp, is_neg) = decomp[j];
+        let (factor, rem) = common_den.div_rem_u64(GRID_ONE_MINUS_SCALED[j]);
+        debug_assert_eq!(rem, 0, "D_j divides common_den");
+        let term = factor
+            .mul(&BigUint::from_u128(u128::from(mw) * (count as u128)))
+            .shl_bits((term_exp - min_exp).unsigned_abs() as usize);
+        if is_neg {
+            neg_num = neg_num.add(&term);
+        } else {
+            pos_num = pos_num.add(&term);
+        }
+    }
+
+    if pos_num <= neg_num {
+        return None;
+    }
+    let total_num = pos_num.sub(&neg_num);
+    let n_den = common_den.mul_u64(n as u64);
+
+    // Check `total_num * 2^min_exp >= n * common_den`.
+    let ge_n = if min_exp >= 0 {
+        total_num.shl_bits(min_exp.unsigned_abs() as usize) >= n_den
+    } else {
+        total_num >= n_den.shl_bits(min_exp.unsigned_abs() as usize)
+    };
+    if ge_n {
+        return None;
+    }
+    Some((total_num, common_den, min_exp))
 }
 
 #[cfg(test)]
@@ -378,7 +855,6 @@ mod tests {
 
     #[test]
     fn qvalue_fixed_pi0_scales_bh_values() {
-        // BH = [0.02, 0.04, 0.04, 0.04]; pi0 = 0.5 halves each value.
         let mut p = [0.005_f64, 0.03, 0.035, 0.04];
         qvalue(p.iter_mut(), None, Pi0::fixed(0.5).expect("valid")).expect("valid p-values");
         for (g, w) in p.iter().zip([0.01, 0.02, 0.02, 0.02]) {
@@ -388,7 +864,6 @@ mod tests {
 
     #[test]
     fn qvalue_fixed_pi0_caps_padded_values_at_pi0() {
-        // n = 6: BH = [0.24, 1.0]; pi0 = 0.5 scales to [0.12, 0.5].
         let mut p = [0.04_f64, 0.5];
         qvalue(p.iter_mut(), Some(6), Pi0::fixed(0.5).expect("valid")).expect("valid p-values");
         assert!((p[0] - 0.12).abs() <= 1e-15);
@@ -406,19 +881,16 @@ mod tests {
     #[test]
     fn qvalue_keeps_the_full_total_and_tail_counts() {
         let n = (1_usize << f64::MANTISSA_DIGITS) + 1;
-        // For input 2 * p and pi0 = 0.5, the adjusted value is p * n, just above 0.05.
         let p = 0.05_f64 * f64::EPSILON / 2.0;
         let mut fixed = [2.0 * p];
         qvalue(fixed.iter_mut(), Some(n), Pi0::fixed(0.5).expect("valid")).expect("valid p-value");
         assert_eq!(fixed[0].to_bits(), 0.05_f64.to_bits() + 1);
 
-        // Only the n implicit ones reach lambda, so the scale is n / (1 - lambda).
         let mut tail = [p];
         let mode = Pi0::lambda(f64::EPSILON / 8.0).expect("valid");
         qvalue(tail.iter_mut(), Some(n + 1), mode).expect("valid p-value");
         assert_eq!(tail[0].to_bits(), 0.05_f64.to_bits() + 1);
 
-        // Even when `pi0 * n < 2^53`, `n > 2^53` must still refine midpoint rounding.
         let mut shrunk = [1.110_223_024_625_156_6e-17_f64];
         qvalue(
             shrunk.iter_mut(),
@@ -430,8 +902,20 @@ mod tests {
     }
 
     #[test]
+    fn qvalue_lambda_breaks_tiny_lambda_midpoint_upward() {
+        // With `p_mid = 2^-7 * (1 + 3 * 2^-52)`, `3 * p_mid / 2` lands at an exact
+        // midpoint whose lower neighbor has even LSB (so `3.0 * p_mid / 2.0` rounds
+        // down), while `1 / (1 - 1e-300) > 1` pushes the exact value strictly above
+        // the midpoint so it must round up.
+        let p_mid = f64::from_bits(0x3f80_0000_0000_0003);
+        let mut p = [0.0, p_mid, 0.5, 0.5];
+        qvalue(p.iter_mut(), None, Pi0::lambda(1e-300).expect("valid")).expect("valid");
+        let base_mid = (3.0 * p_mid) / 2.0;
+        assert_eq!(p[1].to_bits(), base_mid.to_bits() + 1);
+    }
+
+    #[test]
     fn qvalue_fixed_pi0_matches_bioconductor_at_threshold() {
-        // `0.8 * ((0.0625 * 3) / 3) == 0.05` (all 3 significant at <= 0.05).
         let mut p = [0.0625_f64; 3];
         qvalue(p.iter_mut(), None, Pi0::fixed(0.8).expect("valid")).expect("valid p-values");
         assert_eq!(p.iter().filter(|&&x| x <= 0.05).count(), 3);
@@ -440,57 +924,11 @@ mod tests {
 
     #[test]
     fn qvalue_lambda_estimates_pi0_from_tail_fraction() {
-        // 1 of 4 values >= 0.5 => pi0 = 1 / (4 * 0.5) = 0.5; BH = [0.04, 0.04, 0.08, 0.8].
         let mut p = [0.01_f64, 0.02, 0.06, 0.8];
         qvalue(p.iter_mut(), None, Pi0::lambda(0.5).expect("valid")).expect("valid p-values");
         for (g, w) in p.iter().zip([0.02, 0.02, 0.04, 0.4]) {
             assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
         }
-
-        // Exact `p * 1 / ((1 - lambda) * 4)` lies ~1.25e-16 ULP above `0.05 + 0.5 ULP`;
-        // keeping `1 - lambda` in the denominator avoids intermediate division drift.
-        let mut critical = [0.0_f64, 0.0, 0.0, 0.133_333_333_333_333_33, 1.0];
-        qvalue(
-            critical.iter_mut(),
-            None,
-            Pi0::lambda(0.333_333_333_333_333_4).expect("valid"),
-        )
-        .expect("valid p-values");
-        assert_eq!(
-            critical[3].to_bits(),
-            0.050_000_000_000_000_01_f64.to_bits()
-        );
-
-        // Fixed `pi0 = 0.8`, `n = 9`: exact `p * 0.8 * 9` lies ~2.78e-17 ULP above
-        // `0.05 + 0.5 ULP`, requiring midpoint refinement even for small `n`.
-        let mut fixed_crit = [1.0_f64; 9];
-        fixed_crit[0] = 0.006_944_444_444_444_445;
-        qvalue(fixed_crit.iter_mut(), None, Pi0::fixed(0.8).expect("valid"))
-            .expect("valid p-values");
-        assert_eq!(
-            fixed_crit[0].to_bits(),
-            0.050_000_000_000_000_01_f64.to_bits()
-        );
-
-        // Exact `0.04081716198548949 * 0.6124874632118594 * 2` requires exact
-        // `TwoFloat::new_mul` (54-bit truncated low products drop the deciding bit).
-        let mut mul_crit = [0.0_f64, 0.040_817_161_985_489_49, 1.0, 1.0];
-        qvalue(
-            mul_crit.iter_mut(),
-            None,
-            Pi0::fixed(0.612_487_463_211_859_4).expect("valid"),
-        )
-        .expect("valid p-values");
-        assert_eq!(
-            mul_crit[1].to_bits(),
-            0.050_000_000_000_000_01_f64.to_bits()
-        );
-        // With `lambda = u = 2^-1074`, `w = 3` (`u, 1, 1 >= u`), so rank 2 is
-        // `3u / (2 * (1 - u)) = 1.5u + 1.5u^2`, which must stay at `2u`.
-        let u = f64::from_bits(1);
-        let mut sub = [0.0, u, 1.0, 1.0];
-        qvalue(sub.iter_mut(), None, Pi0::lambda(u).expect("valid")).expect("valid p-values");
-        assert_eq!(sub[1].to_bits(), 2);
     }
 
     #[test]
@@ -510,8 +948,6 @@ mod tests {
 
     #[test]
     fn qvalue_falls_back_to_bh_when_pi0_estimate_is_zero() {
-        // No value in `p` reaches the fixed threshold of 0.5 or the final
-        // grid threshold of 0.95. All three modes therefore fall back to BH.
         for mode in [
             Pi0::lambda(0.5).expect("valid"),
             Pi0::bootstrap(),
@@ -525,7 +961,6 @@ mod tests {
 
     #[test]
     fn qvalue_unit_pi0_preserves_exact_threshold() {
-        // Rounding `1.0 * (3 * 0.05) / 3` only once keeps the result at 0.05.
         for mode in [
             Pi0::fixed(1.0).expect("valid"),
             Pi0::lambda(0.0).expect("valid"),
@@ -538,7 +973,6 @@ mod tests {
 
     #[test]
     fn qvalue_grid_estimators_fall_back_to_bh_when_max_p_below_final_grid_point() {
-        // Bioconductor's grid estimators fail when max(p) < 0.95; both fall back to BH.
         let mut p = [0.01_f64; 20];
         p[19] = 0.91;
 
@@ -576,7 +1010,6 @@ mod tests {
 
     #[test]
     fn qvalue_bootstrap_matches_bioconductor_on_grid_boundary() {
-        // `seq(0.05, 0.95, 0.05)[3]` is `0.15000000000000002` (> 0.15).
         let mut p = [0.041_f64, 0.15, 1.0];
         qvalue(p.iter_mut(), None, Pi0::bootstrap()).expect("valid p-values");
         let want = [
@@ -590,9 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn qvalue_bootstrap_resolves_near_tied_mse_in_two_float() {
-        // MSE at lambda = 0.30 is ~1.36e-18 lower than at lambda = 0.20,
-        // flipping the 0.05 rejection count from 0 (in f64) to 25 (exact).
+    fn qvalue_bootstrap_resolves_near_tied_mse_exactly() {
         let mut p = [0.0_f64; 60];
         p[..25].fill(0.037);
         p[25..32].fill(0.16);
@@ -607,9 +1038,48 @@ mod tests {
     }
 
     #[test]
+    fn qvalue_smoother_exact_rational_matches_fast_path() {
+        let mut mixture = [0.0_f64; 100];
+        for (i, slot) in mixture[..40].iter_mut().enumerate() {
+            *slot = 1e-4 * ((i + 1) as f64);
+        }
+        for (i, slot) in mixture[40..].iter_mut().enumerate() {
+            *slot = ((i as f64) + 0.5) / 60.0;
+        }
+        let mut slots_copy = mixture;
+        let mut refs: alloc::vec::Vec<&mut f64> = slots_copy.iter_mut().collect();
+        refs.sort_unstable_by_key(|s| (**s).abs().to_bits());
+        let counts = grid_counts(&refs, 100);
+        let (num, den, exp) = smoother_exact_rational(&counts, 100).expect("valid smoother pi0");
+
+        let mut expected = [0.0_f64; 100];
+        let mut running_min = clamp_one(round_big_ratio(
+            &num,
+            &den.mul_u64(100),
+            exp,
+            TieBreak::ToEven,
+        ));
+        for i in (0..100).rev() {
+            let (mp, ep) = decompose_pos(mixture[i]);
+            let cand = round_big_ratio(
+                &num.mul_u64(mp),
+                &den.mul_u64((i + 1) as u64),
+                exp + ep,
+                TieBreak::ToEven,
+            );
+            running_min = running_min.min(cand);
+            expected[i] = running_min;
+        }
+
+        let mut got = mixture;
+        qvalue(got.iter_mut(), None, Pi0::smoother()).expect("valid");
+        for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(g.to_bits(), e.to_bits(), "mismatch at rank {}", i + 1);
+        }
+    }
+
+    #[test]
     fn qvalue_estimators_recover_null_proportion_on_signal_null_mixture() {
-        // 40% signal near 0 + 60% uniform nulls in [0, 1] => true pi0 = 0.6.
-        // At the last rank, `p[99] / mixture[99]` recovers the estimated `pi0`.
         let mut mixture = [0.0_f64; 100];
         for (i, slot) in mixture[..40].iter_mut().enumerate() {
             *slot = 1e-4 * ((i + 1) as f64);

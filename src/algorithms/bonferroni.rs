@@ -1,30 +1,42 @@
 use crate::utils::{apply_unsorted_iter, apply_unsorted_slice};
 use crate::{Error, Float};
 
-use super::{clamp_one, fused_mul_usize, is_large_usize};
+use super::{clamp_one, is_large_usize, mul_usize_exact};
 
 pub(crate) fn bonferroni<T: Float>(p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
-    apply_unsorted_slice(p, explicit_n, |p, n, n_non_nan| {
-        if is_large_usize(n) {
-            bonferroni_slice_impl::<T, true>(p, n, n_non_nan);
+    #[cold]
+    fn bonferroni_slice_large<T: Float>(p: &mut [T], n: usize, n_non_nan: usize) {
+        if n_non_nan == p.len() {
+            for x in p {
+                *x = T::from_f64(clamp_one(mul_usize_exact::<true>((*x).into(), n)));
+            }
         } else {
-            bonferroni_slice_impl::<T, false>(p, n, n_non_nan);
-        }
-    })
-}
-
-fn bonferroni_slice_impl<T: Float, const LARGE: bool>(p: &mut [T], n: usize, n_non_nan: usize) {
-    if n_non_nan == p.len() {
-        for x in p.iter_mut() {
-            bonferroni_scale_element::<T, LARGE>(x, n);
-        }
-    } else {
-        for x in p.iter_mut() {
-            if !x.is_nan() {
-                bonferroni_scale_element::<T, LARGE>(x, n);
+            for x in p {
+                if !x.is_nan() {
+                    *x = T::from_f64(clamp_one(mul_usize_exact::<true>((*x).into(), n)));
+                }
             }
         }
     }
+
+    apply_unsorted_slice(p, explicit_n, |p, n, n_non_nan| {
+        if is_large_usize(n) {
+            bonferroni_slice_large(p, n, n_non_nan);
+            return;
+        }
+        let count = super::usize_to_f64::<false>(n);
+        if n_non_nan == p.len() {
+            for x in p {
+                *x = T::from_f64(clamp_one((*x).into() * count));
+            }
+        } else {
+            for x in p {
+                if !x.is_nan() {
+                    *x = T::from_f64(clamp_one((*x).into() * count));
+                }
+            }
+        }
+    })
 }
 
 pub(crate) fn bonferroni_iter<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
@@ -32,25 +44,23 @@ where
     T: Float + 'a,
     I: Iterator<Item = &'a mut T>,
 {
+    #[cold]
+    fn bonferroni_iter_large<T: Float>(slots: &mut [&mut T], n: usize) {
+        for slot in slots {
+            **slot = T::from_f64(clamp_one(mul_usize_exact::<true>((**slot).into(), n)));
+        }
+    }
+
     apply_unsorted_iter(iter, explicit_n, |slots, n| {
         if is_large_usize(n) {
-            bonferroni_iter_impl::<T, true>(slots, n);
+            bonferroni_iter_large(slots, n);
         } else {
-            bonferroni_iter_impl::<T, false>(slots, n);
+            let count = super::usize_to_f64::<false>(n);
+            for slot in slots {
+                **slot = T::from_f64(clamp_one((**slot).into() * count));
+            }
         }
     })
-}
-
-fn bonferroni_iter_impl<T: Float, const LARGE: bool>(slots: &mut [&mut T], n: usize) {
-    for slot in slots {
-        bonferroni_scale_element::<T, LARGE>(*slot, n);
-    }
-}
-
-#[inline]
-fn bonferroni_scale_element<T: Float, const LARGE: bool>(p: &mut T, n: usize) {
-    let value: f64 = (*p).into();
-    *p = T::from_f64(clamp_one(fused_mul_usize::<LARGE>(value, n)));
 }
 
 #[cfg(test)]
@@ -104,5 +114,15 @@ mod tests {
         let mut p = [3.0_f32 * 2.0_f32.powi(-28)];
         bonferroni(&mut p, Some(n)).expect("valid f32");
         assert_eq!(p[0].to_bits(), 0.187_500_01_f32.to_bits());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn bonferroni_preserves_exact_low_bits_for_large_n() {
+        let n = (1_usize << f64::MANTISSA_DIGITS) + 1;
+        let p = 0.05_f64 * (f64::EPSILON / 2.0);
+        let mut buf = [p];
+        bonferroni(&mut buf, Some(n)).expect("valid");
+        assert_eq!(buf[0].to_bits(), 0.05_f64.to_bits() + 1);
     }
 }

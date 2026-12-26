@@ -1,3 +1,7 @@
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::exact::{BigUint, TieBreak, decompose_pos, round_fixed_point, round_mul_usize};
 use crate::fma::fma;
 use crate::two_float::TwoFloat;
 use crate::utils::{apply_unsorted_iter, apply_unsorted_slice};
@@ -44,163 +48,233 @@ fn sidak_scale_element<T: Float>(p: &mut T, n: usize, saturate_p: f64) {
     }
 }
 
-/// Evaluates `1 - (1 - p)^exp` for `p` in `[0.0, 1.0]` and integer `exp >= 1`.
+/// Exact IEEE 754 rounding of `1 - (1 - p)^exp` for `p` in `[0.0, 1.0]` and
+/// integer `exp >= 1`.
 ///
-/// Read the bits of `exp` from left to right. Start with exponent 1 and
-/// value `p`. Each bit doubles the exponent, then a set bit adds one.
-/// Updating the adjusted value directly avoids subtracting nearly equal
-/// numbers when `p` is small.
+/// Uses a fast `(1 - p)^exp` double-double path when `p * exp >= 0.01` and
+/// `exp <= 2^24` (pre-splitting `1 - p` once and using `FastTwoSum`), a
+/// cancellation-free `1 - (1 - p)^e` loop for smaller `p` or larger `exp`, a
+/// tiny-product shortcut, and an unbounded adaptive-precision Ziv fallback.
 pub(super) fn sidak_scale(p: f64, exp: usize) -> f64 {
     if p == 0.0 || exp <= 1 {
         return p;
     }
-    let product = p * exp as f64;
+    let exp_f = exp as f64;
+    let product = p * exp_f;
     if p >= 1.0 || product > SATURATE {
         return 1.0;
     }
 
-    // The correction to p * exp is at most (p * exp)^2 / 2. Here
-    // it is less than half the spacing between p and the next f64.
-    if product * (exp as f64) < f64::EPSILON / 4.0 {
+    // Fast path for moderate-to-large `p * exp` (`>= 0.01`) and `exp <= 2^24`:
+    // computing `q = (1 - p)^exp` directly requires only one Veltkamp split
+    // per step and `FastTwoSum`, while losing at most ~31 bits out of 106.
+    if product >= 0.01 && exp <= (1 << 24) {
+        return sidak_pow_complement(p, exp, exp_f);
+    }
+
+    // When `p * exp^2 < 2^-55`, `0 < exp * p - (1 - (1 - p)^exp) < (exp * p)^2 / 2`
+    // is strictly smaller than the minimum nonzero distance of `exp * p` to any
+    // `f64` midpoint, so rounding `exp * p` with ties broken downward is exact.
+    if product * exp_f < f64::EPSILON / 8.0 {
         return sidak_tiny(p, exp);
     }
 
+    sidak_direct_loop(p, exp)
+}
+
+/// Fast `TwoFloat` evaluation of `1 - (1 - p)^exp` via `q = (1 - p)^exp`.
+#[inline]
+fn sidak_pow_complement(p: f64, exp: usize, exp_f: f64) -> f64 {
+    const SPLIT: f64 = ((1_u64 << f64::MANTISSA_DIGITS.div_ceil(2)) + 1) as f64;
+
+    let base = TwoFloat::new_sub(1.0, p);
+    let base_hi = base.hi();
+    let base_lo = base.lo();
+    // Pre-split `base_hi` once outside the bit loop for the non-FMA Dekker path.
+    let cb = SPLIT * base_hi;
+    let b_hi = cb - (cb - base_hi);
+    let b_lo = base_hi - b_hi;
+
+    let mut q = base;
+    for bit in (0..exp.ilog2()).rev() {
+        // Fast squaring: only one Veltkamp split and FastTwoSum.
+        let qh_val = q.hi();
+        let sq = qh_val * qh_val;
+        let sq_err = fma(qh_val, qh_val, -sq).unwrap_or_else(|| {
+            let cq = SPLIT * qh_val;
+            let q_hi = cq - (cq - qh_val);
+            let q_lo = qh_val - q_hi;
+            ((q_hi * q_hi - sq) + 2.0 * q_hi * q_lo) + q_lo * q_lo
+        });
+        let sq_low = fma(2.0 * qh_val, q.lo(), sq_err).unwrap_or(sq_err + 2.0 * qh_val * q.lo());
+        q = TwoFloat::fast_add(sq, sq_low);
+
+        if exp & (1 << bit) != 0 {
+            let qh_val = q.hi();
+            let prod = qh_val * base_hi;
+            let prod_err = fma(qh_val, base_hi, -prod).unwrap_or_else(|| {
+                let cq = SPLIT * qh_val;
+                let q_hi = cq - (cq - qh_val);
+                let q_lo = qh_val - q_hi;
+                ((q_hi * b_hi - prod) + q_lo * b_hi + q_hi * b_lo) + q_lo * b_lo
+            });
+            let prod_low = fma(qh_val, base_lo, prod_err)
+                .and_then(|acc| fma(q.lo(), base_hi, acc))
+                .unwrap_or(prod_err + qh_val * base_lo + q.lo() * base_hi);
+            q = TwoFloat::fast_add(prod, prod_low);
+        }
+
+        // `(1 - p)^exp <= (1 - p)^e < 1e-18 << 2^-54` guarantees rounding to 1.0.
+        if q.hi() < 1e-18 {
+            return 1.0;
+        }
+    }
+
+    let adjusted = TwoFloat::ONE - q;
+    let margin = q.hi() * (16.0 * exp_f * f64::EPSILON * f64::EPSILON)
+        + adjusted.hi() * (8.0 * f64::EPSILON * f64::EPSILON);
+    let lower = adjusted.hi() + (adjusted.lo() - margin);
+    let upper = adjusted.hi() + (adjusted.lo() + margin);
+    if lower.to_bits() == upper.to_bits() {
+        lower
+    } else {
+        sidak_exact_ziv(p, exp)
+    }
+}
+
+/// Cancellation-free `TwoFloat` loop updating `adjusted = 1 - (1 - p)^e` directly
+/// for small `p * exp < 0.01` or large `exp > 2^24`.
+#[inline]
+fn sidak_direct_loop(p: f64, exp: usize) -> f64 {
+    const SPLIT: f64 = ((1_u64 << f64::MANTISSA_DIGITS.div_ceil(2)) + 1) as f64;
+
     let mut adjusted = TwoFloat::from(p);
     for bit in (0..exp.ilog2()).rev() {
-        // Doubling the exponent gives 2 * adjusted - adjusted².
-        // Keep the subtraction error and the first-order correction from lo.
-        let twice = 2.0 * adjusted.hi();
-        let square = TwoFloat::new_mul_with_fma(adjusted.hi(), adjusted.hi());
-        let difference = twice - square.hi();
-        let residual = ((twice - difference) - square.hi()) - square.lo();
+        let ah = adjusted.hi();
+        let twice = 2.0 * ah;
+        let sq = ah * ah;
+        let sq_err = fma(ah, ah, -sq).unwrap_or_else(|| {
+            let ca = SPLIT * ah;
+            let a_hi = ca - (ca - ah);
+            let a_lo = ah - a_hi;
+            ((a_hi * a_hi - sq) + 2.0 * a_hi * a_lo) + a_lo * a_lo
+        });
+        let difference = twice - sq;
+        let residual = ((twice - difference) - sq) - sq_err;
         let low = fma(2.0 - twice, adjusted.lo(), residual)
             .unwrap_or(residual + (2.0 - twice) * adjusted.lo());
-        adjusted = TwoFloat::new_add(difference, low);
+        adjusted = TwoFloat::fast_add(difference, low);
 
         if exp & (1 << bit) != 0 {
             adjusted += p * (1.0 - adjusted);
         }
     }
 
-    // Reserve 64 EPSILON² per exponent bit for accumulated rounding errors.
-    // Recompute only if the two ends of this interval round differently.
     let margin = adjusted.hi() * (64.0 * f64::from(usize::BITS) * f64::EPSILON * f64::EPSILON);
     let lower = adjusted.hi() + (adjusted.lo() - margin);
     let upper = adjusted.hi() + (adjusted.lo() + margin);
     if lower.to_bits() == upper.to_bits() {
         lower
     } else {
-        sidak_near_midpoint(p, exp)
+        sidak_exact_ziv(p, exp)
     }
 }
 
-/// The exact product is a multiple of the spacing at `p`. The correction
-/// can therefore affect rounding only when the product is exactly halfway.
-/// In that case the adjusted value is just below the midpoint.
 #[cold]
 fn sidak_tiny(p: f64, exp: usize) -> f64 {
-    const FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
-
-    // A subnormal uses the first normal exponent without its implicit 1.
-    let bits = p.to_bits();
-    let exponent = (bits >> FRACTION_BITS).max(1);
-    let significand = bits - ((exponent - 1) << FRACTION_BITS);
-    let product = u128::from(significand) * (exp as u128);
-    let shift = (u128::BITS - product.leading_zeros()).saturating_sub(f64::MANTISSA_DIGITS);
-
-    // Adding just under half a step rounds up only above the midpoint.
-    let half = (1_u128 << shift) >> 1;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the rounded value fits in 54 bits"
-    )]
-    let rounded = ((product + half.saturating_sub(1)) >> shift) as u64;
-    // Addition also carries a rounded significand into the next exponent.
-    f64::from_bits(((exponent - 1 + u64::from(shift)) << FRACTION_BITS) + rounded)
+    round_mul_usize(p, exp, TieBreak::Down)
 }
 
-/// Compute `1 - (1 - p)^exp` with 320 fractional bits on the stack.
-/// Each product discards less than 2^-320, so the accumulated absolute
-/// error is below `exp * 2^-320`, at most 2^-256 on 64-bit targets.
+/// Adaptive-precision Ziv fixed-point evaluation of `1 - (1 - p)^exp`.
+///
+/// Tracks an exact upper bound `err` (in units of `2^(-64*words)`) on the
+/// downward truncation of `(1 - p)^exp` so `[hi_val - err, hi_val]` rigorously
+/// encloses the exact result. Doubles precision until both endpoints round to
+/// the same `f64` (terminates immediately whenever `err == 0`, which includes
+/// every possible exact `f64` midpoint).
 #[cold]
-fn sidak_near_midpoint(p: f64, exp: usize) -> f64 {
-    const WORDS: usize = 5;
-    const RADIX: f64 = (1_u128 << u64::BITS) as f64;
-    // Each integer represents its value divided by 2^320, low word first.
-    type Fraction = [u64; WORDS];
-
-    fn one_minus(mut value: Fraction) -> Fraction {
-        // Subtract the numerator from 2^320 by inverting all bits and adding 1.
-        let mut carry = true;
-        for word in &mut value {
-            (*word, carry) = (!*word).overflowing_add(u64::from(carry));
-        }
-        value
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "split the 128-bit product into two 64-bit words"
-    )]
-    fn multiply(left: Fraction, right: Fraction) -> Fraction {
-        let mut product = [0_u64; 2 * WORDS];
-        for (i, a) in left.into_iter().enumerate() {
-            let mut carry = 0;
-            for (j, b) in right.into_iter().enumerate() {
-                let sum = u128::from(a) * u128::from(b) + u128::from(product[i + j]) + carry;
-                product[i + j] = sum as u64;
-                carry = sum >> u64::BITS;
+fn sidak_exact_ziv(p: f64, exp: usize) -> f64 {
+    /// Multiplies two `words`-limb fractions in `[0, 1)` (units of `2^(-64*words)`),
+    /// returning the truncated top `words` limbs and whether any discarded bit was nonzero.
+    fn mul_fixed_trunc(left: &[u64], right: &[u64], words: usize) -> (Vec<u64>, bool) {
+        let mut prod = vec![0_u64; 2 * words];
+        for (i, &a) in left.iter().enumerate() {
+            let mut carry = 0_u128;
+            let a128 = u128::from(a);
+            for (j, &b) in right.iter().enumerate() {
+                let sum = a128 * u128::from(b) + u128::from(prod[i + j]) + carry;
+                #[expect(clippy::cast_possible_truncation, reason = "extract low 64 bits")]
+                {
+                    prod[i + j] = sum as u64;
+                }
+                carry = sum >> 64;
             }
-            product[i + WORDS] = carry as u64;
+            #[expect(clippy::cast_possible_truncation, reason = "carry fits in u64")]
+            {
+                prod[i + words] = carry as u64;
+            }
         }
-        // Discard the low half to restore the original scale.
-        core::array::from_fn(|i| product[WORDS + i])
+        let truncated = prod[..words].iter().any(|&w| w != 0);
+        (prod[words..].to_vec(), truncated)
     }
 
-    // The tiny-input branch already handled p * exp² < 2^-54.
-    // With exp < 2^64, p needs at most 234 fractional bits here.
-    let mut digits = [0; WORDS];
-    let mut rest = p;
-    for word in digits.iter_mut().rev() {
-        rest *= RADIX;
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "extract the integer part of a nonnegative value below 2^64"
-        )]
-        {
-            *word = rest as u64;
+    /// Computes `2^(64*words) - value` for a nonzero `words`-limb fraction `value < 2^(64*words)`.
+    fn one_minus_fixed(value: &[u64]) -> Vec<u64> {
+        let mut out = Vec::with_capacity(value.len());
+        let mut carry = true;
+        for &w in value {
+            let (res, next_carry) = (!w).overflowing_add(u64::from(carry));
+            out.push(res);
+            carry = next_carry;
         }
-        rest -= *word as f64;
+        out
     }
 
-    let base = one_minus(digits);
-    let mut power = base;
-    for bit in (0..exp.ilog2()).rev() {
-        power = multiply(power, power);
-        if exp & (1 << bit) != 0 {
-            power = multiply(power, base);
-        }
-    }
-    if power == [0; WORDS] {
-        return 1.0;
-    }
-    let value = one_minus(power);
+    let (m, e) = decompose_pos(p);
+    // `e <= 0` because `0 < p < 1`. Ensure `w_bits > -e` so `p` is exact.
+    let min_bits = e.unsigned_abs() as usize + 64;
+    let mut words = (min_bits.div_ceil(64)).max(6);
 
-    // Since p * exp is at least about 2^-118, the leading bit is in the
-    // top two words. Save one bit for any discarded nonzero digits so
-    // the conversion to f64 can distinguish an exact tie from a near tie.
-    let top = WORDS - 1 - usize::from(value[WORDS - 1] == 0);
-    let has_remainder = value[..top - 1].iter().any(|&word| word != 0);
-    let leading = (u128::from(value[top]) << u64::BITS)
-        | u128::from(value[top - 1])
-        | u128::from(has_remainder);
-    let scale = if top == WORDS - 1 {
-        RADIX * RADIX
-    } else {
-        RADIX * RADIX * RADIX
-    };
-    leading as f64 / scale
+    loop {
+        let w_bits = words * 64;
+        let shift = w_bits - (e.unsigned_abs() as usize);
+        let p_big = BigUint::from_u64(m).shl_bits(shift);
+        let mut p_limbs = p_big.limbs().to_vec();
+        p_limbs.resize(words, 0);
+
+        let base = one_minus_fixed(&p_limbs);
+        let mut power = base.clone();
+        let mut err = 0_u128;
+        for bit in (0..exp.ilog2()).rev() {
+            let (sq, trunc) = mul_fixed_trunc(&power, &power, words);
+            power = sq;
+            err = 2 * err + u128::from(trunc);
+            if exp & (1 << bit) != 0 {
+                let (next, trunc) = mul_fixed_trunc(&power, &base, words);
+                power = next;
+                err += u128::from(trunc);
+            }
+        }
+
+        let one = BigUint::from_u64(1).shl_bits(w_bits);
+        let power_lo = BigUint::from_limbs(power);
+        let err_big = BigUint::from_u128(err);
+        let power_hi = power_lo.add(&err_big);
+
+        let hi_val = one.sub(&power_lo);
+        let lo_val = if power_hi >= one {
+            BigUint::zero()
+        } else {
+            one.sub(&power_hi)
+        };
+
+        let lo_f64 = round_fixed_point(&lo_val, w_bits, TieBreak::ToEven).min(1.0);
+        let hi_f64 = round_fixed_point(&hi_val, w_bits, TieBreak::ToEven).min(1.0);
+        if lo_f64.to_bits() == hi_f64.to_bits() {
+            return lo_f64;
+        }
+        words *= 2;
+    }
 }
 
 #[cfg(test)]
@@ -209,8 +283,6 @@ mod tests {
 
     #[test]
     fn sidak_distinguishes_near_and_exact_midpoints() {
-        // Just below 0.5, the exact result is 0.75 - 2^-54 - 2^-108.
-        // Dropping the last term rounds to 0.75 instead of its predecessor.
         let below_half = f64::from_bits(0.5_f64.to_bits() - 1);
         assert_eq!(sidak_scale(below_half, 2).to_bits(), 0.75_f64.to_bits() - 1);
 
@@ -220,22 +292,19 @@ mod tests {
             0.4375_f64.to_bits() + 1
         );
 
-        // An exact tie at 1 - 2^-54 rounds to the even neighbor, 1.
         let tie = 1.0 - 1.0 / f64::from(1_u32 << 27);
         assert_eq!(sidak_scale(tie, 2).to_bits(), 1.0_f64.to_bits());
     }
 
     #[test]
-    fn sidak_near_midpoint_matches_exact_integer_powers() {
-        // For p = numerator / 16, both powers fit in u128 through exp = 31.
-        // Dividing by a power of two preserves the rounding of the numerator.
+    fn sidak_exact_ziv_matches_exact_integer_powers() {
         for exp in 2..=31 {
             let denominator = 16_u128.pow(exp);
             for numerator in 1..16_u128 {
                 let p = numerator as f64 / 16.0;
                 let adjusted = denominator - (16 - numerator).pow(exp);
                 let expected = adjusted as f64 / denominator as f64;
-                let got = sidak_near_midpoint(p, exp as usize);
+                let got = sidak_exact_ziv(p, exp as usize);
                 assert_eq!(got.to_bits(), expected.to_bits(), "p = {p}, exp = {exp}");
             }
         }
@@ -243,10 +312,7 @@ mod tests {
 
     #[test]
     fn sidak_retains_small_corrections_across_power_steps() {
-        // Reference values rounded once from the exact rational power.
         for (p, exp, expected) in [
-            // These lose one step without the product error in the square
-            // and in the odd-exponent increment, respectively.
             (3.0 / 16.0, 27, 0.996_325_223_075_634_4_f64),
             (5.0 / 32.0, 13, 0.890_155_272_474_487_4),
             (8.881_784_197_001_256e-16, 5, 4.440_892_098_500_621e-15),
@@ -258,8 +324,6 @@ mod tests {
 
     #[test]
     fn sidak_breaks_product_ties_toward_the_smaller_value() {
-        // The product lies exactly halfway. Subtracting even a tiny p²
-        // correction makes the smaller neighbor strictly closer.
         for p in [
             f64::from_bits(f64::MIN_POSITIVE.to_bits() + 1),
             f64::from_bits(0x3b80_0000_0000_0001),
@@ -274,12 +338,18 @@ mod tests {
         let count = 1_usize << f64::MANTISSA_DIGITS;
         let p = f64::from_bits(0x394f_ffff_ffff_ffff);
         assert_eq!(sidak_scale(p, count + 1).to_bits(), 0x3c9f_ffff_ffff_ffff);
-        // (count + 3) times the smallest positive f64 is halfway between
-        // two neighbors whose spacing is twice the input.
         assert_eq!(
             sidak_scale(f64::from_bits(1), count + 3).to_bits(),
             0x0020_0000_0000_0001
         );
+    }
+
+    #[test]
+    fn sidak_large_count_scales_small_p() {
+        let n = usize::MAX;
+        let got = sidak_scale(1.0 / n as f64, n);
+        let want = -((-1.0 / n as f64).ln_1p() * n as f64).exp_m1();
+        assert!((got - want).abs() < 1e-12);
     }
 
     #[test]
@@ -300,7 +370,6 @@ mod tests {
 
     #[test]
     fn sidak_matches_closed_form() {
-        // n = 4: 1 - (1 - p)^4 for p in [0.0, 0.2, 0.5, 1.0].
         let input = [0.0_f64, 0.2, 0.5, 1.0];
         let want = [0.0, 0.5904, 0.9375, 1.0];
 
@@ -319,7 +388,6 @@ mod tests {
 
     #[test]
     fn sidak_slice_preserves_nans() {
-        // n = 2: 1 - 0.5^2 = 0.75, 1 - 0.8^2 = 0.36.
         let mut p = [0.5_f64, f64::NAN, 0.2];
         sidak(&mut p, None).expect("valid p-values");
         assert!((p[0] - 0.75).abs() <= 1e-15);
@@ -329,7 +397,6 @@ mod tests {
 
     #[test]
     fn sidak_avoids_small_p_cancellation_f64() {
-        // 1 - (1 - 1e-12)^10 = 1e-11 - 4.5e-23 + ...
         let mut p = [1e-12_f64];
         sidak(&mut p, Some(10)).expect("valid p-values");
         let want = 9.999_999_999_955e-12_f64;
@@ -343,7 +410,6 @@ mod tests {
 
     #[test]
     fn sidak_avoids_small_p_underflow_f32() {
-        // Naive `1.0_f32 - (1.0 - 1e-9)^10` underflows to 0.0 in f32.
         let mut p = [1e-9_f32];
         sidak(&mut p, Some(10)).expect("valid f32");
         assert!((p[0] - 1e-8_f32).abs() <= 1e-14_f32, "got {:.8e}", p[0]);
