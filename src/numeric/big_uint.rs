@@ -457,19 +457,31 @@ mod tests {
 
     #[test]
     fn biguint_div_rem_handles_knuth_edge_cases() {
-        // Trigger qhat == 2^64 and Knuth's add-back step.
+        // Trigger `qhat > u64::MAX` clamping (`qhat == 2^64 + 1`) in Knuth step D3.
         let divisor = BigUint::from_limbs(vec![u64::MAX, 1_u64 << 63]);
         let dividend = BigUint::from_limbs(vec![0, u64::MAX - 1, 1_u64 << 63]);
         let (q, r) = dividend.div_rem(&divisor);
         assert_eq!(q.mul(&divisor).add(&r), dividend);
         assert!(r < divisor);
 
-        // Another add-back trigger: v = [1, u64::MAX, 1<<63], u = [0, 0, u64::MAX - 1, 1<<63].
-        let v = BigUint::from_limbs(vec![1, u64::MAX, 1_u64 << 63]);
-        let u = BigUint::from_limbs(vec![0, 0, u64::MAX - 1, 1_u64 << 63]);
-        let (q2, r2) = u.div_rem(&v);
-        assert_eq!(q2.mul(&v).add(&r2), u);
-        assert!(r2 < v);
+        // Trigger Knuth step D6 add-back (`underflow == true`):
+        // v = [1, 1, 1<<63], u = [0, 2, 0, 1] -> D3 gives qhat=2, rhat=0, qhat*v2 == u[1],
+        // and the nonzero v[0]=1 forces borrow underflow and add-back to q=1.
+        let v_addback = BigUint::from_limbs(vec![1, 1, 1_u64 << 63]);
+        let u_addback = BigUint::from_limbs(vec![0, 2, 0, 1]);
+        let (q_ab, r_ab) = u_addback.div_rem(&v_addback);
+        assert_eq!(q_ab, BigUint::from_u64(1));
+        assert_eq!(q_ab.mul(&v_addback).add(&r_ab), u_addback);
+        assert!(r_ab < v_addback);
+
+        // Large-quotient Knuth step D6 add-back: D3 gives qhat = u64::MAX, rhat = 0,
+        // and v[0] = u64::MAX forces underflow and add-back to q = u64::MAX - 1.
+        let v_large = BigUint::from_limbs(vec![u64::MAX, 1, 1_u64 << 63]);
+        let u_large = BigUint::from_limbs(vec![0, u64::MAX, 1_u64 << 63, (1_u64 << 63) - 1]);
+        let (q_lg, r_lg) = u_large.div_rem(&v_large);
+        assert_eq!(q_lg, BigUint::from_u64(u64::MAX - 1));
+        assert_eq!(q_lg.mul(&v_large).add(&r_lg), u_large);
+        assert!(r_lg < v_large);
     }
 
     proptest! {

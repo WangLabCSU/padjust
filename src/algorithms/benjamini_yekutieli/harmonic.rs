@@ -1,4 +1,3 @@
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::algorithms::scan::clamp_one;
@@ -233,24 +232,20 @@ fn harmonic_interval(n: usize, prec_bits: usize) -> (BigUint, BigUint, usize) {
     let half_inv_err = 1_u64;
 
     let mut val = ln_val.add(&gamma_val).add(&half_inv);
-    let mut err = u128::from(ln_err) + u128::from(gamma_err) + u128::from(half_inv_err);
+    let base_err = u128::from(ln_err) + u128::from(gamma_err) + u128::from(half_inv_err);
 
-    // 4. Euler–Maclaurin Bernoulli tail using Knuth–Buckholtz tangent numbers:
+    // 4. Euler–Maclaurin Bernoulli tail using streaming Knuth–Buckholtz tangent numbers:
     //    `|B_{2m}| / (2m) = T_m / (2^(2m) * (2^(2m) - 1))`.
+    //    Computing T_m on demand avoids precomputing unused high-order terms and
+    //    guarantees reaching the turning point at any `prec_bits`.
     //    The alternating remainder is strictly bounded by the first omitted term.
-    let target_bits = (u64::BITS - target.leading_zeros()) as usize;
-    let m_cap = match usize::try_from(target) {
-        // Reach past the turning point `m ~ pi * target` when `target` is small.
-        Ok(t) if t <= frac_bits => (t * 32 / 10 + 8).min(frac_bits / 2),
-        _ => (frac_bits / (2 * target_bits.saturating_sub(2).max(1)) + 24).min(frac_bits / 2),
-    }
-    .max(16);
-    let tangent = tangent_numbers(m_cap);
+    let mut tangents = TangentIter::new();
     let target_sq = BigUint::from_u128(u128::from(target) * u128::from(target));
     let mut target_pow = target_sq.clone();
     let mut prev_term: Option<BigUint> = None;
 
-    for (m, t_m) in tangent.iter().enumerate().skip(1) {
+    for m in 1_usize.. {
+        let t_m = tangents.next_tangent();
         let two_m = 2 * m;
         // denom = 2^(2m) * (2^(2m) - 1) * target^(2m)
         let two_pow_minus_one = BigUint::from_u64(1)
@@ -261,6 +256,7 @@ fn harmonic_interval(n: usize, prec_bits: usize) -> (BigUint, BigUint, usize) {
 
         if term.is_zero() || prev_term.as_ref().is_some_and(|p| term >= *p) {
             // Remainder is strictly bounded by `term + 1` ULPs of `2^-frac_bits`.
+            let err = base_err + ((m - 1) as u128);
             let rem_bound = term.add(&BigUint::from_u64(1));
             let err_big = if let Some(rem_u64) = rem_bound.to_u64() {
                 BigUint::from_u128(err + u128::from(rem_u64))
@@ -275,17 +271,10 @@ fn harmonic_interval(n: usize, prec_bits: usize) -> (BigUint, BigUint, usize) {
         } else {
             val = val.add(&term);
         }
-        err += 1;
         prev_term = Some(term);
         target_pow = target_pow.mul(&target_sq);
     }
-
-    // Fallback if loop exhausted `m_cap`: bound remainder by last computed term.
-    let last = prev_term.unwrap_or_else(|| BigUint::from_u64(1));
-    let err_big = BigUint::from_u128(err)
-        .add(&last)
-        .add(&BigUint::from_u64(1));
-    finish_shifted_harmonic(val, err_big, n_u64, target, frac_bits)
+    unreachable!("Euler-Maclaurin terms strictly increase past m ~ pi * target")
 }
 
 fn finish_shifted_harmonic(
@@ -314,21 +303,43 @@ fn finish_shifted_harmonic(
     (lo, hi, frac_bits)
 }
 
-/// Computes exact tangent numbers `T_1, ..., T_m_max` via Knuth–Buckholtz (1967).
-fn tangent_numbers(m_max: usize) -> Vec<BigUint> {
-    let mut t = vec![BigUint::zero(); m_max + 1];
-    t[1] = BigUint::from_u64(1);
-    for k in 2..=m_max {
-        t[k] = t[k - 1].mul_u64((k - 1) as u64);
-    }
-    for k in 2..=m_max {
-        for j in k..=m_max {
-            let right = t[j].mul_u64((j - k + 2) as u64);
-            let left = t[j - 1].mul_u64((j - k) as u64);
-            t[j] = left.add(&right);
+/// Streaming Knuth–Buckholtz (1967) tangent-number generator yielding `T_1, T_2, ...`
+/// on demand in `O(m)` operations per step without precomputing unused terms.
+struct TangentIter {
+    col: Vec<BigUint>,
+    j: usize,
+}
+
+impl TangentIter {
+    fn new() -> Self {
+        Self {
+            col: Vec::new(),
+            j: 0,
         }
     }
-    t
+
+    fn next_tangent(&mut self) -> &BigUint {
+        self.j += 1;
+        let j = self.j;
+        if j == 1 {
+            self.col.push(BigUint::zero());
+            self.col.push(BigUint::from_u64(1));
+            return &self.col[1];
+        }
+        // Column recurrence of Knuth–Buckholtz:
+        // `T[1][j] = (j - 1) * T[1][j - 1]`
+        // `T[k][j] = (j - k) * T[k][j - 1] + (j - k + 2) * T[k - 1][j]` for `2 <= k < j`
+        // `T[j][j] = 2 * T[j - 1][j]`
+        self.col[1] = self.col[1].mul_u64((j - 1) as u64);
+        for k in 2..j {
+            let left = self.col[k].mul_u64((j - k) as u64);
+            let right = self.col[k - 1].mul_u64((j - k + 2) as u64);
+            self.col[k] = left.add(&right);
+        }
+        let diag = self.col[j - 1].shl_bits(1);
+        self.col.push(diag);
+        &self.col[j]
+    }
 }
 
 /// Computes `ln(2) * 2^frac_bits` with rigorous error bound in ULPs of `2^-frac_bits`.
@@ -471,6 +482,13 @@ mod tests {
             assert_eq!(lo_f.to_bits(), exact_h64.to_bits(), "prec={prec}");
             assert_eq!(hi_f.to_bits(), exact_h64.to_bits(), "prec={prec}");
         }
+
+        // Verify interval width remains strictly `<< 2^-prec_bits` at high precision
+        // where a fixed `m_cap` previously truncated the Euler–Maclaurin tail early.
+        let (lo, hi, frac) = harmonic_interval(5000, 2048);
+        let width = hi.sub(&lo);
+        let max_width = BigUint::from_u64(1).shl_bits(frac - 2048);
+        assert!(width < max_width, "width exceeded 2^-2048 at n=5000");
     }
 
     #[test]

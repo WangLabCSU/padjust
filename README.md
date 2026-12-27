@@ -26,28 +26,9 @@ fast path.
 | `Method::TwoStageBKY`        | FDR      | $O(n \log n)$   |
 | `Method::None`               | —        | $O(n)$          |
 
-## Precision
-
 Every method guarantees **correctly rounded IEEE 754 output** (round-to-nearest-even,
 ≤ 0.5 ULP) over all finite inputs in `[0.0, 1.0]` (both normal and subnormal,
-for both `f64` and `f32`):
-
-- **Error-bounded fast paths**: normal inputs use certified double-double
-  (`TwoFloat`), Taylor, and table-driven Ziv enclosures with rigorous error
-  bounds, and subnormal inputs use bit-lifted normal arithmetic to avoid x86
-  subnormal microcode traps.
-- **Exact fallbacks**: ambiguous midpoints and extreme exponents fall back to
-  exact `u128` / `BigUint` rational arithmetic (for `BH`, `Hommel`, `TwoStageBH`,
-  `TwoStageBKY`, `QValue`, and small-`n` `BY`) or unbounded adaptive-precision
-  Ziv refinement (for large-`n` `BY`, `Sidak`, and `HolmSidak`).
-- **`Method::QValue`**: the $\lambda$ grid (`0.05, 0.10, ..., 0.95`) and cubic
-  smoothing spline weights matching Bioconductor `qvalue` are treated as exact
-  `f64` constants, and all subsequent arithmetic (including bootstrap MSE
-  comparisons and smoother evaluation) is exact.
-- **`f32` inputs**: computed using **round-to-odd `f64` (`RTO_f64`)**
-  intermediates (Boldo & Melquiond, 2008) so the final write-back to `f32` is
-  strictly single-rounded (≤ 0.5 ULP in `f32`, zero double rounding, preserving
-  counts $n > 2^{24}$).
+for both `f64` and `f32`).
 
 ## Usage
 

@@ -19,8 +19,9 @@ const SMALL_SORT_THRESHOLD: usize = 128;
 const CAN_ALIAS_U64_F64: bool = core::mem::size_of::<u64>() == core::mem::size_of::<f64>()
     && core::mem::align_of::<u64>() >= core::mem::align_of::<f64>();
 
-/// Below this element count, stack-backed `driftsort` avoids radix histogram
-/// initialization overhead and eliminates heap allocation completely.
+/// Below this element count, stack-backed `sort_unstable()` avoids radix
+/// histogram initialization overhead (zero heap allocation except on a
+/// `> 32`-element inverted `f64` top-30-bit collision run).
 const RADIX_THRESHOLD: usize = 512;
 
 #[inline]
@@ -55,10 +56,21 @@ where
     Ok(())
 }
 
-/// Validates a contiguous slice, sorts its non-`NaN` elements into a contiguous
-/// `f64` buffer (using a zero-alloc fast path when already sorted or `<= 512`
-/// elements, and an 8-byte 3-pass 10-bit LSD radix sort above that), runs `f`,
-/// and scatters the adjusted results back into `p`.
+/// Validates a contiguous slice, orders its non-`NaN` elements into a contiguous
+/// `f64` buffer, runs `f`, and scatters the adjusted results back into `p`.
+///
+/// Allocation behavior:
+/// - Already-sorted `f64` slices run in place with zero heap allocation.
+/// - Already-sorted `f32` slices convert sequentially with no sort, using a
+///   stack buffer for `<= 128` elements and a `Vec<f64>` above `128`.
+/// - Unsorted slices with `p.len() <= u32::MAX` and `<= 512` non-`NaN` elements
+///   (`<= 128` inline, `129..=512` out-of-line) use stack-backed
+///   `sort_unstable()`; they do not heap-allocate unless an inverted `f64`
+///   top-30-bit collision run exceeds 32 elements (`sort_top30_run`).
+/// - Above `512` non-`NaN` elements (or when `p.len() > u32::MAX`), scratch
+///   buffers are heap-allocated (counting sort for `<= 32` distinct values,
+///   3-pass 10-bit LSD radix sort otherwise, or a `usize`-indexed fallback
+///   beyond `u32::MAX`).
 pub(crate) fn apply_sorted_slice<T: Float>(
     p: &mut [T],
     explicit_n: Option<usize>,
@@ -78,6 +90,20 @@ pub(crate) fn apply_sorted_slice<T: Float>(
             return Ok(());
         }
         // Already-sorted `f32` slice (no `NaN`s): convert sequentially with no sort.
+        if n_non_nan <= SMALL_SORT_THRESHOLD {
+            let mut vals = [0.0_f64; SMALL_SORT_THRESHOLD];
+            let vals = &mut vals[..n_non_nan];
+            for (dst, &v) in vals.iter_mut().zip(p.iter()) {
+                *dst = v.into();
+            }
+            if vals[n_non_nan - 1] != 0.0 {
+                f(vals, n);
+                for (dst, &val) in p.iter_mut().zip(vals.iter()) {
+                    *dst = T::from_f64(val);
+                }
+            }
+            return Ok(());
+        }
         let mut vals: Vec<f64> = p.iter().map(|&v| v.into()).collect();
         if vals[n_non_nan - 1] != 0.0 {
             f(&mut vals, n);
@@ -273,10 +299,11 @@ fn apply_sorted_slice_medium<T: Float>(
     apply_sorted_slice_stack::<T, RADIX_THRESHOLD>(p, m, n, f);
 }
 
-/// Zero-heap-allocation sorted path for slices with at most `CAP` non-`NaN`
-/// entries. Packs 8-byte `(top30 << 32) | idx` entries so `driftsort` sorts
-/// bare `u64`s with no indirect loads, then resolves any rare top-30-bit
-/// collisions on the contiguous `vals` buffer.
+/// Stack-backed sorted path for slices with at most `CAP` non-`NaN` entries.
+/// Packs 8-byte `(top30 << 32) | idx` entries so `sort_unstable()` sorts bare
+/// `u64`s with no indirect loads, then resolves any rare top-30-bit collisions
+/// on the contiguous `vals` buffer (heap-allocating only for inverted `f64`
+/// collision runs longer than 32).
 fn apply_sorted_slice_stack<T: Float, const CAP: usize>(
     p: &mut [T],
     m: usize,

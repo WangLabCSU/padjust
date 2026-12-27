@@ -880,16 +880,16 @@ fn oracle_sidak_midpoints() {
 #[test]
 fn adversarial_sub_105_bit_midpoints_match_exact_oracle() {
     // BY at n = 64, 65, 100, 1000 constructed via continued fractions to land
-    // within 105..108 bits (4.6e-17 .. 2.9e-16 ULP) of an f64 midpoint,
+    // within 105..107 bits (4.6e-17 .. 2.5e-16 ULP) of an f64 midpoint,
     // forcing the exact small-n rational and adaptive-precision Ziv fallbacks.
     for &(n, p_bits, want_bits) in &[
         (
             64_usize,
-            0x3f59_0391_0fb7_be62_u64,
-            0x3fdd_aa74_947f_9f51_u64,
+            0x3f38_e8bb_bf4e_d5e6_u64,
+            0x3fbd_8aa1_c2ca_8a6a_u64,
         ),
-        (65, 0x3f53_52f2_afa1_1449, 0x3fd7_59f0_c036_bffb),
-        (100, 0x3f49_87c7_9615_38a4, 0x3fd9_ddc9_d10f_4c35),
+        (65, 0x3f39_ccfe_3958_1d98, 0x3fbf_2d89_d0eb_d6ef),
+        (100, 0x3f21_df0b_b5db_a7a6, 0x3fb2_1b40_78bd_e88c),
         (1000, 0x3f19_3e8f_7f5d_bf4f, 0x3fe7_1130_64af_af01),
     ] {
         let mut p = [f64::from_bits(p_bits)];
@@ -902,17 +902,17 @@ fn adversarial_sub_105_bit_midpoints_match_exact_oracle() {
         );
     }
 
-    // QValue(Smoother) constructed via continued fractions to land 3.6e-16 ULP
-    // (~105 bits) above an f64 midpoint, forcing the exact BigUint rational fallback.
+    // QValue(Smoother) constructed via continued fractions to land 1.72e-16 ULP
+    // (~105.4 bits) above an f64 midpoint, forcing the exact BigUint rational fallback.
     let mut smoother_p = [0.01_f64; 25];
-    smoother_p[0] = f64::from_bits(0x3eec_f688_34b9_bcdd);
+    smoother_p[0] = f64::from_bits(0x3eed_a95c_c463_0d36);
     smoother_p[15..].copy_from_slice(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.96]);
     Method::QValue(Pi0::smoother())
         .adjust(&mut smoother_p)
         .expect("valid");
     assert_eq!(
         smoother_p[0].to_bits(),
-        0x3f2b_020b_3ffd_d7aa,
+        0x3f2b_a8cd_942e_93d9,
         "QValue(Smoother) 105-bit midpoint failed: got 0x{:016x}",
         smoother_p[0].to_bits()
     );
