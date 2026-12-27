@@ -1180,11 +1180,11 @@ mod tests {
 
     #[test]
     fn apply_sorted_slice_radix_branchless_handles_half_nans_and_trailing_nans() {
-        // 1200 elements with 50% NaNs (600 valid > RADIX_THRESHOLD) and trailing
-        // NaNs at the end of the slice so the branchless `m + 1` slot is exercised.
+        // Ten valid values, 590 alternating pairs, then ten NaNs that write
+        // to the extra slot after all 600 valid values have been collected.
         let mut slice_vals: Vec<f64> = (0..1200_usize)
             .map(|i| {
-                if i >= 1190 || i % 2 == 1 {
+                if i >= 1190 || (i >= 10 && i % 2 == 1) {
                     f64::NAN
                 } else {
                     ((1200 - i) as f64) / 1200.0
@@ -1193,6 +1193,8 @@ mod tests {
             .collect();
         let mut iter_vals = slice_vals.clone();
         let transform = |sorted: &mut [f64], n: usize| {
+            assert_eq!(n, 600);
+            assert_eq!(sorted.len(), 600);
             for (rank, slot) in sorted.iter_mut().enumerate() {
                 *slot = ((*slot) * (n as f64) / ((rank + 1) as f64)).min(1.0);
             }
