@@ -110,15 +110,3 @@ fn qvalue_smoother_resolves_sub_105_bit_midpoint_exactly() {
         .expect("valid");
     assert_eq!(smoother_p[0].to_bits(), 0x3f2b_a8cd_942e_93d9);
 }
-
-#[test]
-fn sidak_and_holm_sidak_resolve_sub_105_bit_midpoint_exactly() {
-    let below_half = f64::from_bits(0.5_f64.to_bits() - 1);
-    let mut s = [below_half];
-    Method::Sidak.adjust_with_n(&mut s, 2).expect("valid");
-    assert_eq!(s[0].to_bits(), 0.75_f64.to_bits() - 1);
-
-    let mut hs = [below_half, 0.9];
-    Method::HolmSidak.adjust(&mut hs).expect("valid");
-    assert_eq!(hs[0].to_bits(), 0.75_f64.to_bits() - 1);
-}

@@ -22,7 +22,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn none_preserves_exact_bits_for_slice_and_iter() {
+    fn none_counts_only_non_nan_values_toward_the_minimum_count() {
+        assert_eq!(none(&[0.25, f64::NAN, 0.5], Some(2)), Ok(()));
+    }
+
+    #[test]
+    fn none_iter_preserves_signed_zero_and_nan_payloads() {
         let mut p = [
             0.0_f64,
             -0.0,
@@ -32,24 +37,7 @@ mod tests {
         ];
         let orig = p.map(f64::to_bits);
 
-        none(&p, None).expect("valid slice");
-        none(&p, Some(5)).expect("valid explicit n");
         none_iter(p.iter_mut(), None).expect("valid iter");
         assert_eq!(p.map(f64::to_bits), orig);
-    }
-
-    #[test]
-    fn none_rejects_invalid_p_value_and_count() {
-        assert_eq!(
-            none(&[0.1, 1.5], None),
-            Err(Error::InvalidPValue {
-                index: 1,
-                value: 1.5,
-            })
-        );
-        assert_eq!(
-            none(&[0.0, f64::NAN, 0.25, 1.0], Some(2)),
-            Err(Error::InvalidCount { n: 2, min_n: 3 })
-        );
     }
 }

@@ -179,12 +179,12 @@ mod tests {
         );
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn sidak_large_count_scales_small_p() {
         let n = usize::MAX;
         let got = sidak_scale::<RoundF64>(1.0 / n as f64, n);
-        let want = -((-1.0 / n as f64).ln_1p() * n as f64).exp_m1();
-        assert!((got - want).abs() < 1e-12);
+        assert_eq!(got.to_bits(), 0.632_120_558_828_557_7_f64.to_bits());
     }
 
     #[test]
@@ -204,50 +204,23 @@ mod tests {
     }
 
     #[test]
-    fn sidak_matches_closed_form() {
-        let input = [0.0_f64, 0.2, 0.5, 1.0];
-        let want = [0.0, 0.5904, 0.9375, 1.0];
-
-        let mut via_iter = input;
-        sidak_iter(via_iter.iter_mut(), None).expect("valid p-values");
-        for (g, w) in via_iter.iter().zip(want) {
-            assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
-        }
-
-        let mut via_slice = input;
-        sidak(&mut via_slice, None).expect("valid p-values");
-        for (g, w) in via_slice.iter().zip(want) {
-            assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
-        }
-    }
-
-    #[test]
-    fn sidak_slice_preserves_nans() {
-        let mut p = [0.5_f64, f64::NAN, 0.2];
-        sidak(&mut p, None).expect("valid p-values");
-        assert!((p[0] - 0.75).abs() <= 1e-15);
-        assert!(p[1].is_nan());
-        assert!((p[2] - 0.36).abs() <= 1e-15);
-    }
-
-    #[test]
-    fn sidak_avoids_small_p_cancellation_f64() {
-        let mut p = [1e-12_f64];
-        sidak(&mut p, Some(10)).expect("valid p-values");
-        let want = 9.999_999_999_955e-12_f64;
-        assert!(
-            (p[0] - want).abs() <= 1e-26,
-            "got {:.17e}, want {:.17e}",
-            p[0],
-            want
+    fn sidak_adjusts_four_values_in_place() {
+        let mut values = [0.0_f64, 0.2, 0.5, 1.0];
+        sidak(&mut values, None).expect("valid p-values");
+        assert_eq!(
+            values.map(f64::to_bits),
+            [0.0_f64, 0.5904, 0.9375, 1.0].map(f64::to_bits)
         );
     }
 
     #[test]
-    fn sidak_avoids_small_p_underflow_f32() {
-        let mut p = [1e-9_f32];
-        sidak(&mut p, Some(10)).expect("valid f32");
-        assert!((p[0] - 1e-8_f32).abs() <= 1e-14_f32, "got {:.8e}", p[0]);
+    fn sidak_iter_uses_only_the_yielded_values_as_the_comparison_count() {
+        let mut values = [0.0_f64, 0.2, 0.5, 1.0];
+        sidak_iter(values.iter_mut().step_by(2), None).expect("valid p-values");
+        assert_eq!(
+            values.map(f64::to_bits),
+            [0.0_f64, 0.2, 0.75, 1.0].map(f64::to_bits)
+        );
     }
 
     #[test]

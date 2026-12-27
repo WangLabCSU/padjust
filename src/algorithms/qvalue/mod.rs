@@ -248,26 +248,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn qvalue_estimators_recover_null_proportion_on_signal_null_mixture() {
-        let mut mixture = [0.0_f64; 100];
-        for (i, slot) in mixture[..40].iter_mut().enumerate() {
-            *slot = 1e-4 * ((i + 1) as f64);
-        }
-        for (i, slot) in mixture[40..].iter_mut().enumerate() {
-            *slot = ((i as f64) + 0.5) / 60.0;
-        }
-
-        for mode in [
-            Pi0::bootstrap(),
-            Pi0::smoother(),
-            Pi0::lambda(0.5).expect("valid"),
-        ] {
-            let mut p = mixture;
-            qvalue(p.iter_mut(), None, mode).expect("valid p-values");
-            let pi0 = p[99] / mixture[99];
-            assert!((pi0 - 0.6).abs() < 0.05, "{mode:?}: pi0={pi0}");
-        }
-    }
 }

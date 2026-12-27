@@ -317,23 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn hommel_exact_hull_handles_extreme_exponent_span() {
-        let p = [1e-300_f64, 0.5, 1.0];
-        assert_fast_matches_definition(&p, p.len());
-        let p2 = [1e-300_f64, 1e-200, 0.5, 0.5 + 1e-16, 1.0];
-        assert_fast_matches_definition(&p2, p2.len());
-    }
-
-    #[test]
-    fn hommel_matches_expected_values_on_unsorted_input() {
-        let mut unsorted = [0.04_f64, 0.001, 0.2, 0.01, 0.05];
-        hommel(unsorted.iter_mut(), None).expect("valid p-values");
-        for (g, w) in unsorted.iter().zip([0.08, 0.005, 0.2, 0.04, 0.1]) {
-            assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
-        }
-    }
-
-    #[test]
     fn hommel_matches_expected_values_on_padded_input() {
         let mut padded = [0.04_f64, 0.001, 0.2, 0.01, 0.05];
         hommel(padded.iter_mut(), Some(8)).expect("valid p-values");
@@ -347,29 +330,6 @@ mod tests {
         let mut ties = [0.03_f64; 4];
         hommel(ties.iter_mut(), Some(6)).expect("valid p-values");
         assert_eq!(ties.map(f64::to_bits), [0.09_f64.to_bits(); 4]);
-    }
-
-    #[test]
-    fn hommel_matches_definition_on_subnormal_inputs() {
-        assert_fast_matches_definition(
-            &[
-                f64::from_bits(1),
-                f64::from_bits(1),
-                f64::from_bits(2),
-                f64::from_bits(3),
-            ],
-            4,
-        );
-        assert_fast_matches_definition(
-            &[
-                f64::from_bits(1),
-                f64::from_bits(2),
-                f64::from_bits(3),
-                f64::from_bits(4),
-                f64::from_bits(6),
-            ],
-            8,
-        );
     }
 
     #[test]
@@ -411,17 +371,6 @@ mod tests {
         let mut p = [below_one / 4.0, above_one / 2.0];
         hommel(p.iter_mut(), Some(4)).expect("valid p-values");
         assert_eq!(p.map(f64::to_bits), [below_one, 1.0].map(f64::to_bits));
-    }
-
-    #[test]
-    fn hommel_compacts_hull_without_losing_exactness() {
-        let input: Vec<f64> = (1..=160_usize)
-            .map(|k| {
-                let u = (k as f64) / 160.0;
-                u * u * u
-            })
-            .collect();
-        assert_fast_matches_definition(&input, input.len());
     }
 
     fn unit_and_subnormals(max_len: usize) -> impl Strategy<Value = Vec<f64>> {

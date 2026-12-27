@@ -61,13 +61,6 @@ mod tests {
     }
 
     #[test]
-    fn by_preserves_negative_zero() {
-        let mut values = [-0.0_f64];
-        benjamini_yekutieli(values.iter_mut(), Some(65)).expect("valid p-value");
-        assert!(values[0].is_sign_negative());
-    }
-
-    #[test]
     fn by_scales_subnormal_values() {
         let mut p = [f64::from_bits(3885); 2];
         benjamini_yekutieli(p.iter_mut(), Some(66)).expect("valid p-values");
@@ -98,12 +91,13 @@ mod tests {
         );
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
-    fn by_handles_usize_max_in_constant_time() {
+    fn by_rounds_adjusted_values_at_usize_max() {
         let inv_n = 1.0 / (usize::MAX as f64);
         let mut extreme = [0.01 * inv_n, inv_n];
         benjamini_yekutieli(extreme.iter_mut(), Some(usize::MAX)).expect("valid p-values");
-        assert!(0.0 < extreme[0] && extreme[0] < 1.0);
-        assert_eq!(extreme[1].to_bits(), 1.0_f64.to_bits());
+        let expected = [0.449_386_352_207_380_3_f64, 1.0];
+        assert_eq!(extreme.map(f64::to_bits), expected.map(f64::to_bits));
     }
 }

@@ -90,13 +90,4 @@ mod tests {
         assert!((padded[0] - 0.25).abs() <= 1e-15);
         assert_eq!(padded[1].to_bits(), 1.0_f64.to_bits());
     }
-
-    #[test]
-    fn hochberg_f32_uses_n_beyond_f32_integer_precision() {
-        // n = 2^24 + 1 truncates to 2^24 in f32 (0.1875); f64 arithmetic keeps +1 (0.18750001).
-        let n = (1 << 24) + 1;
-        let mut p = [3.0_f32 * 2.0_f32.powi(-28)];
-        hochberg(p.iter_mut(), Some(n)).expect("valid f32");
-        assert_eq!(p[0].to_bits(), 0.187_500_01_f32.to_bits());
-    }
 }

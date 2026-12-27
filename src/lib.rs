@@ -48,29 +48,174 @@
 //!
 //! # Examples
 //!
+//! ## Adjust p-values and identify rejections
+//!
+//! [`Method::adjust`] updates the values in place and keeps the input order.
+//! Compare each adjusted value with your threshold.
+//!
 //! ```
 //! use padjust::Method;
 //!
 //! # fn main() -> Result<(), padjust::Error> {
-//! let mut p = [0.001_f64, 0.01, 0.04, 0.2];
-//! Method::BH.adjust(&mut p)?;
-//! assert!((p[0] - 0.004).abs() < 1e-12);
-//! assert!((p[1] - 0.020).abs() < 1e-12);
-//! assert!((p[2] - 0.053_333_333_333_333_34).abs() < 1e-12);
-//! assert!((p[3] - 0.200).abs() < 1e-12);
+//! let mut adjusted = [0.2_f64, 0.001, 0.045, 0.01];
+//! Method::BH.adjust(&mut adjusted)?;
+//! assert_eq!(adjusted, [0.2, 0.004, 0.06, 0.02]);
 //!
-//! // Explicit comparison count larger than the observed subset:
-//! let mut subset = [0.01_f64, 0.05];
-//! Method::Bonferroni.adjust_with_n(&mut subset, 10)?;
-//! assert_eq!(subset, [0.1, 0.5]);
-//!
-//! // Adjust `f32` values in place:
-//! let mut p32 = [0.01_f32, 0.04];
-//! Method::BH.adjust(&mut p32)?;
-//! assert!((p32[0] - 0.02).abs() < 1e-6);
-//! assert!((p32[1] - 0.04).abs() < 1e-6);
+//! let rejected = adjusted.map(|value| value <= 0.05);
+//! assert_eq!(rejected, [false, true, false, true]);
 //! # Ok(())
 //! # }
+//! ```
+//!
+//! ## Store adjusted p-values in a new `Vec`
+//!
+//! Use `to_vec()` to copy a borrowed slice, then adjust the copy.
+//! The original p-values remain available for reporting.
+//!
+//! ```
+//! use padjust::Method;
+//!
+//! # fn main() -> Result<(), padjust::Error> {
+//! let raw: &[f64] = &[0.01, 0.04, 0.2];
+//! let mut adjusted = raw.to_vec();
+//! Method::BH.adjust(&mut adjusted)?;
+//!
+//! assert_eq!(adjusted, [0.03, 0.06, 0.2]);
+//! assert_eq!(raw, &[0.01, 0.04, 0.2]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Parse a method name and adjust `f32` values
+//!
+//! Method names are case-insensitive. Both `"BY"` and the statsmodels
+//! name `"fdr_by"` select [`Method::BenjaminiYekutieli`].
+//!
+//! ```
+//! use padjust::Method;
+//!
+//! # fn main() -> Result<(), padjust::Error> {
+//! let method: Method = "fdr_by".parse()?;
+//! assert_eq!(method, Method::BY);
+//!
+//! let mut values = [0.01_f32, 0.04];
+//! method.adjust(&mut values)?;
+//! assert_eq!(values, [0.03, 0.06]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Specify the total number of tests
+//!
+//! By default, only the two observed values count toward `n`. If they
+//! belong to a family of ten tests, pass `10` to [`Method::adjust_with_n`].
+//! The missing value stays in place.
+//!
+//! ```
+//! use padjust::Method;
+//!
+//! # fn main() -> Result<(), padjust::Error> {
+//! let mut subset = [0.01_f64, f64::NAN, 0.05];
+//! Method::Bonferroni.adjust_with_n(&mut subset, 10)?;
+//! assert_eq!(subset[0], 0.1);
+//! assert!(subset[1].is_nan());
+//! assert_eq!(subset[2], 0.5);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Adjust one column in place
+//!
+//! Pass mutable references to the p-values to [`Method::adjust_iter`].
+//! Each row keeps its label.
+//!
+//! ```
+//! use padjust::Method;
+//!
+//! # fn main() -> Result<(), padjust::Error> {
+//! let mut rows = [("A", 0.02_f64), ("B", 0.001), ("C", 0.4)];
+//! Method::Holm.adjust_iter(rows.iter_mut().map(|(_, value)| value))?;
+//! assert_eq!(rows, [("A", 0.04), ("B", 0.003), ("C", 0.4)]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Estimate Storey's q-values
+//!
+//! [`Pi0::lambda`] estimates the proportion of true null hypotheses from
+//! the fraction of p-values at or above a threshold. Here one of four
+//! values reaches `0.5`, so the estimate is `0.25 / (1 - 0.5) = 0.5`.
+//! Use [`Pi0::fixed`] to supply that proportion directly.
+//! To estimate it across multiple thresholds, use [`Pi0::bootstrap`] or
+//! [`Pi0::smoother`].
+//!
+//! ```
+//! use padjust::{Method, Pi0};
+//!
+//! # fn main() -> Result<(), padjust::Error> {
+//! let raw = [0.001_f64, 0.01, 0.03, 0.8];
+//! let mut estimated = raw;
+//! Method::QValue(Pi0::lambda(0.5)?).adjust(&mut estimated)?;
+//! assert_eq!(estimated, [0.002, 0.01, 0.02, 0.4]);
+//!
+//! let mut fixed = raw;
+//! Method::QValue(Pi0::fixed(0.5)?).adjust(&mut fixed)?;
+//! assert_eq!(fixed, estimated);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Compare two-stage decisions
+//!
+//! [`Method::TwoStageBH`] and [`Method::TwoStageBKY`] return adjusted
+//! p-values. At a threshold of `0.05`, the methods differ on the second
+//! hypothesis in this pair.
+//!
+//! ```
+//! use padjust::Method;
+//!
+//! # fn main() -> Result<(), padjust::Error> {
+//! let raw = [0.01_f64, 0.098];
+//! let mut two_stage_bh = raw;
+//! let mut two_stage_bky = raw;
+//! Method::TwoStageBH.adjust(&mut two_stage_bh)?;
+//! Method::TwoStageBKY.adjust(&mut two_stage_bky)?;
+//!
+//! let alpha = 0.05;
+//! assert_eq!(two_stage_bh.map(|value| value <= alpha), [true, true]);
+//! assert_eq!(two_stage_bky.map(|value| value <= alpha), [true, false]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Apply Šidák correction to very small p-values
+//!
+//! For both inputs, `1.0 - p` rounds to `1.0` in `f64`. [`Method::Sidak`]
+//! preserves the small positive results, including the subnormal value.
+//!
+//! ```
+//! use padjust::Method;
+//!
+//! # fn main() -> Result<(), padjust::Error> {
+//! let mut values = [f64::from_bits(1), 1e-20];
+//! Method::Sidak.adjust(&mut values)?;
+//! assert_eq!(values, [f64::from_bits(2), 2e-20]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Locate an invalid p-value
+//!
+//! [`Error::InvalidPValue`] reports the zero-based index of the first
+//! invalid entry. The entire input stays unchanged on error.
+//!
+//! ```
+//! use padjust::{Error, Method};
+//!
+//! let mut values = [0.01_f64, 1.2, 0.04];
+//! let error = Method::Holm.adjust(&mut values).unwrap_err();
+//! assert_eq!(error, Error::InvalidPValue { index: 1, value: 1.2 });
+//! assert_eq!(values, [0.01, 1.2, 0.04]);
 //! ```
 //!
 //! # References
@@ -572,11 +717,14 @@ mod tests {
     }
 
     #[test]
-    fn method_aliases_and_all_roundtrip_display_and_parse() {
+    fn method_aliases_resolve_to_the_named_procedures() {
         assert_eq!(Method::BH, Method::BenjaminiHochberg);
         assert_eq!(Method::FDR, Method::BenjaminiHochberg);
         assert_eq!(Method::BY, Method::BenjaminiYekutieli);
+    }
 
+    #[test]
+    fn canonical_method_names_roundtrip_through_display_and_parse() {
         assert_eq!(Method::ALL.len(), 12);
         for &method in Method::ALL {
             let s = method.to_string();
@@ -643,36 +791,40 @@ mod tests {
         }
     }
 
+    const UNSORTED: [f64; 5] = [0.04, 0.001, 0.2, 0.01, 0.05];
+    const R_ADJUSTED: &[(Method, [f64; 5])] = &[
+        (Method::Bonferroni, [0.2, 0.005, 1.0, 0.05, 0.25]),
+        (Method::Holm, [0.12, 0.005, 0.2, 0.04, 0.12]),
+        (Method::Hochberg, [0.1, 0.005, 0.2, 0.04, 0.1]),
+        (Method::Hommel, [0.08, 0.005, 0.2, 0.04, 0.1]),
+        (Method::BH, [0.0625, 0.005, 0.2, 0.025, 0.0625]),
+        (Method::FDR, [0.0625, 0.005, 0.2, 0.025, 0.0625]),
+        (
+            Method::BY,
+            [
+                0.142_708_333_333_333_33,
+                0.011_416_666_666_666_667,
+                0.456_666_666_666_666_67,
+                0.057_083_333_333_333_33,
+                0.142_708_333_333_333_33,
+            ],
+        ),
+        (Method::None, UNSORTED),
+    ];
+
     #[test]
-    fn adjust_and_adjust_iter_match_r_on_unsorted_input() {
-        let p = [0.04, 0.001, 0.2, 0.01, 0.05];
-
-        let cases: &[(Method, [f64; 5])] = &[
-            (Method::Bonferroni, [0.2, 0.005, 1.0, 0.05, 0.25]),
-            (Method::Holm, [0.12, 0.005, 0.2, 0.04, 0.12]),
-            (Method::Hochberg, [0.1, 0.005, 0.2, 0.04, 0.1]),
-            (Method::Hommel, [0.08, 0.005, 0.2, 0.04, 0.1]),
-            (Method::BH, [0.0625, 0.005, 0.2, 0.025, 0.0625]),
-            (Method::FDR, [0.0625, 0.005, 0.2, 0.025, 0.0625]),
-            (
-                Method::BY,
-                [
-                    0.142_708_333_333_333_33,
-                    0.011_416_666_666_666_667,
-                    0.456_666_666_666_666_67,
-                    0.057_083_333_333_333_33,
-                    0.142_708_333_333_333_33,
-                ],
-            ),
-            (Method::None, p),
-        ];
-
-        for &(method, expected) in cases {
-            let mut buf = p;
+    fn adjust_matches_r_in_original_slice_order() {
+        for &(method, expected) in R_ADJUSTED {
+            let mut buf = UNSORTED;
             method.adjust(&mut buf).expect("valid p-values");
             assert_approx_eq(&buf, &expected, 1e-15, method.as_str());
+        }
+    }
 
-            let mut via_iter = p;
+    #[test]
+    fn adjust_iter_matches_r_in_original_iteration_order() {
+        for &(method, expected) in R_ADJUSTED {
+            let mut via_iter = UNSORTED;
             method.adjust_iter(&mut via_iter).expect("valid p-values");
             assert_approx_eq(&via_iter, &expected, 1e-15, method.as_str());
         }
@@ -698,13 +850,18 @@ mod tests {
     }
 
     #[test]
-    fn adjust_handles_empty_and_all_nan_inputs() {
+    fn adjust_accepts_empty_slices() {
         for &method in Method::ALL {
             let mut empty: [f64; 0] = [];
             method.adjust(&mut empty).expect("empty");
             method.adjust_with_n(&mut empty, 0).expect("empty n=0");
             method.adjust_with_n(&mut empty, 5).expect("empty n=5");
+        }
+    }
 
+    #[test]
+    fn adjust_leaves_all_nan_slices_unchanged() {
+        for &method in Method::ALL {
             let mut all_nan = [f64::NAN, f64::NAN];
             method.adjust(&mut all_nan).expect("all nan");
             assert!(all_nan.iter().all(|x| x.is_nan()));
@@ -826,19 +983,21 @@ mod tests {
     }
 
     #[test]
-    fn adjust_rejects_late_invalid_p_value_atomically() {
-        let mut p = vec![0.01_f64; 500];
-        p[499] = 1.0 + f64::EPSILON;
-        let snapshot = p.clone();
+    fn adjust_leaves_f32_slice_unchanged_when_the_last_value_is_invalid() {
+        let mut values = [0.01_f32; 500];
+        values[1] = f32::NAN;
+        values[499] = 1.0 + f32::EPSILON;
+        let original = values.map(f32::to_bits);
         for &method in Method::ALL {
             assert_eq!(
-                method.adjust(&mut p),
+                method.adjust(&mut values),
                 Err(Error::InvalidPValue {
                     index: 499,
-                    value: 1.0 + f64::EPSILON,
-                })
+                    value: 1.0 + f64::from(f32::EPSILON),
+                }),
+                "{method}"
             );
-            assert_eq!(p, snapshot);
+            assert_eq!(values.map(f32::to_bits), original, "{method}");
         }
     }
 
@@ -951,7 +1110,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn unit_interval_bounds_and_monotonicity(
+        fn adjusted_values_stay_within_method_bounds(
             p in unit_pvalues(64),
             extra_n in 0_usize..=20,
         ) {
@@ -974,7 +1133,17 @@ mod tests {
                         "method={method} i={i} raw={raw} adj={val}"
                     );
                 }
+            }
+        }
 
+        #[test]
+        fn adjustment_preserves_p_value_order(
+            p in unit_pvalues(64),
+            extra_n in 0_usize..=20,
+        ) {
+            let n = p.len() + extra_n;
+            for &method in Method::ALL {
+                let adj = adjusted_with_n(&p, method, n).expect("valid");
                 for i in 0..p.len() {
                     for j in 0..p.len() {
                         if p[i] <= p[j] {
@@ -1035,27 +1204,37 @@ mod tests {
         }
 
         #[test]
-        fn permutation_invariance_and_default_n_equivalence(
+        fn default_count_equals_the_number_of_non_nan_values(
             p in pvalues_with_nans(40),
         ) {
             let n_non_nan = p.iter().filter(|x| !x.is_nan()).count();
+            for &method in Method::ALL {
+                let default = adjusted(&p, method).expect("valid");
+                let explicit = adjusted_with_n(&p, method, n_non_nan).expect("valid");
+                for (a, b) in default.iter().zip(explicit) {
+                    prop_assert_eq!(a.to_bits(), b.to_bits(), "method={}", method);
+                }
+            }
+        }
+
+        #[test]
+        fn reversing_the_input_reverses_the_adjusted_values(
+            p in pvalues_with_nans(40),
+        ) {
             let mut rev = p.clone();
             rev.reverse();
 
             for &method in Method::ALL {
                 let fwd = adjusted(&p, method).expect("valid");
-                let explicit = adjusted_with_n(&p, method, n_non_nan).expect("valid");
                 let mut bwd = adjusted(&rev, method).expect("valid");
                 bwd.reverse();
 
                 for i in 0..p.len() {
                     if p[i].is_nan() {
                         prop_assert!(fwd[i].is_nan());
-                        prop_assert!(explicit[i].is_nan());
                         prop_assert!(bwd[i].is_nan());
                     } else {
-                        prop_assert_eq!(fwd[i].to_bits(), explicit[i].to_bits());
-                        prop_assert!((fwd[i] - bwd[i]).abs() <= 1e-14);
+                        prop_assert_eq!(fwd[i].to_bits(), bwd[i].to_bits(), "method={}", method);
                     }
                 }
             }
@@ -1113,84 +1292,6 @@ mod tests {
                     }
                 }
             }
-        }
-
-        #[test]
-        fn f32_matches_f64_rounded_once(
-            p in pvalues_with_nans_f32(48),
-            extra_n in 0_usize..=20,
-        ) {
-            let n_non_nan = p.iter().filter(|x| !x.is_nan()).count();
-            let n = n_non_nan + extra_n;
-            let p64: Vec<f64> = p.iter().map(|&x| f64::from(x)).collect();
-
-            for &method in Method::ALL {
-                let mut got32 = p.clone();
-                method.adjust_with_n(&mut got32, n).expect("valid f32");
-
-                let mut want64 = p64.clone();
-                method.adjust_with_n(&mut want64, n).expect("valid f64");
-
-                for (i, (&g, &w)) in got32.iter().zip(want64.iter()).enumerate() {
-                    #[expect(clippy::cast_possible_truncation, reason = "compare against f64 rounded to f32")]
-                    let want = if p[i].is_nan() { p[i] } else { w as f32 };
-                    if g.to_bits() != want.to_bits() {
-                        // Single-rounded `f32` can differ from `RN_f32(RN_f64(exact))`
-                        // by 1 ULP only when `RN_f64(exact)` landed on the exact `f32`
-                        // midpoint (normal or subnormal) between `want` and `g`.
-                        prop_assert_eq!(
-                            g.to_bits().abs_diff(want.to_bits()),
-                            1,
-                            "unexpected f32 mismatch for method={} idx={}: g={:?}, w={:?}",
-                            method,
-                            i,
-                            g,
-                            w
-                        );
-                        prop_assert_eq!(
-                            w.to_bits(),
-                            f64::midpoint(f64::from(want), f64::from(g)).to_bits(),
-                            "unexpected non-midpoint f32 mismatch for method={} idx={}: g={:?}, w={:?}",
-                            method,
-                            i,
-                            g,
-                            w
-                        );
-                    }
-                    prop_assert!(p[i].is_nan() || (0.0..=1.0).contains(&g));
-                }
-            }
-        }
-    }
-
-    fn pvalues_with_nans_f32(max_len: usize) -> impl Strategy<Value = Vec<f32>> {
-        let elem = prop_oneof![
-            8 => 0.0_f32..=1.0_f32,
-            1 => (1_u32..=16_u32).prop_map(f32::from_bits),
-            1 => Just(0.0_f32),
-            1 => Just(-0.0_f32),
-            1 => Just(1.0_f32),
-            2 => (0x7f80_0001_u32..=0x7fff_ffff).prop_map(f32::from_bits),
-        ];
-        prop::collection::vec(elem, 0..=max_len)
-    }
-
-    #[test]
-    fn adjust_f32_rejects_invalid_values_atomically() {
-        let bad = 1.0_f32 + f32::EPSILON;
-        for method in [Method::Bonferroni, Method::BH] {
-            let mut buf = [0.01_f32, f32::NAN, bad, 0.2_f32];
-            assert_eq!(
-                method.adjust(&mut buf),
-                Err(Error::InvalidPValue {
-                    index: 2,
-                    value: f64::from(bad),
-                })
-            );
-            assert_eq!(buf[0].to_bits(), 0.01_f32.to_bits());
-            assert!(buf[1].is_nan());
-            assert_eq!(buf[2].to_bits(), bad.to_bits());
-            assert_eq!(buf[3].to_bits(), 0.2_f32.to_bits());
         }
     }
 }

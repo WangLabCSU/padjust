@@ -229,3 +229,36 @@ fn cmp_u256(a: [u64; 4], b: [u64; 4]) -> Ordering {
     }
     Ordering::Equal
 }
+
+#[cfg(test)]
+mod tests {
+    use super::hommel_hull_caps;
+
+    #[test]
+    fn hommel_hull_caps_selects_the_minimum_ratio_in_each_suffix() {
+        let sorted = [0.03125, 0.25, 0.375, 1.0];
+        let caps = hommel_hull_caps::<false>(&sorted, sorted.len());
+
+        // In the three-element suffix, 0.375 / 2 beats 0.25 and 1 / 3.
+        assert_eq!(caps, [(0, 1.0), (1, 0.375), (2, 0.375), (1, 0.03125)]);
+    }
+
+    #[test]
+    fn hommel_hull_caps_preserves_the_first_rank_across_compaction() {
+        // Each new value is a quarter of the previous minimum. Rank one
+        // wins every suffix, triggering compaction twice.
+        let sorted: alloc::vec::Vec<_> = (0..160).rev().map(|i| 0.25_f64.powi(i)).collect();
+        let caps = hommel_hull_caps::<false>(&sorted, sorted.len());
+
+        assert_eq!(caps.len(), sorted.len());
+        assert_eq!(caps[0], (0, 1.0));
+        for (index, &cap) in caps.iter().enumerate().skip(1) {
+            assert_eq!(
+                cap,
+                (1, sorted[sorted.len() - 1 - index]),
+                "suffix length {}",
+                index + 1
+            );
+        }
+    }
+}
