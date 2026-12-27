@@ -1,11 +1,18 @@
 use crate::exact::{TieBreak, round_mul_div_u64};
-use crate::utils::apply_sorted_iter;
+use crate::utils::{apply_sorted_iter, apply_sorted_slice};
 use crate::{Error, Float};
 
 use super::{
     is_large_usize, lift_subnormal, lifted_upper_bound, min_non_nan, scale_ratio_u64,
     subnormal_prefix_len, upper_bound, usize_to_f64,
 };
+
+pub(crate) fn benjamini_hochberg_slice<T: Float>(
+    p: &mut [T],
+    explicit_n: Option<usize>,
+) -> Result<(), Error> {
+    apply_sorted_slice(p, explicit_n, benjamini_hochberg_sorted)
+}
 
 pub(crate) fn benjamini_hochberg<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
 where
@@ -15,52 +22,53 @@ where
     apply_sorted_iter(iter, explicit_n, benjamini_hochberg_sorted)
 }
 
-pub(super) fn benjamini_hochberg_sorted<T: Float>(slots: &mut [&mut T], n: usize) {
-    if slots.last().is_none_or(|s| **s == T::ZERO) {
+pub(super) fn benjamini_hochberg_sorted(sorted: &mut [f64], n: usize) {
+    if sorted.last().is_none_or(|&s| s == 0.0) {
         return;
     }
     if is_large_usize(n) {
-        benjamini_hochberg_impl::<T, true>(slots, n);
+        benjamini_hochberg_impl::<true>(sorted, n);
     } else {
-        benjamini_hochberg_impl::<T, false>(slots, n);
+        benjamini_hochberg_impl::<false>(sorted, n);
     }
 }
 
-fn benjamini_hochberg_impl<T: Float, const LARGE: bool>(slots: &mut [&mut T], n: usize) {
+#[inline(never)]
+fn benjamini_hochberg_impl<const LARGE: bool>(sorted: &mut [f64], n: usize) {
     let nf = usize_to_f64::<LARGE>(n);
-    let lp = slots.len();
-    let sub_end = subnormal_prefix_len(slots);
+    let lp = sorted.len();
+    let sub_end = subnormal_prefix_len(sorted);
     let mut running_min = 1.0_f64;
     let mut bound = upper_bound(running_min);
-    for (step, slot) in slots[sub_end..].iter_mut().rev().enumerate() {
+    for (step, slot) in sorted[sub_end..].iter_mut().rev().enumerate() {
         if running_min > 0.0_f64 {
             let rank = lp - step;
-            let p: f64 = (**slot).into();
+            let p = *slot;
             if p * nf <= bound * usize_to_f64::<LARGE>(rank) {
                 running_min = min_non_nan(running_min, scale_ratio_u64::<LARGE>(p, n, rank));
                 bound = upper_bound(running_min);
             }
         }
-        **slot = T::from_f64(running_min);
+        *slot = running_min;
     }
     if sub_end > 0 {
-        bh_subnormal_prefix::<T, LARGE>(&mut slots[..sub_end], n, nf, running_min);
+        bh_subnormal_prefix::<LARGE>(&mut sorted[..sub_end], n, nf, running_min);
     }
 }
 
 #[cold]
-fn bh_subnormal_prefix<T: Float, const LARGE: bool>(
-    slots: &mut [&mut T],
+fn bh_subnormal_prefix<const LARGE: bool>(
+    sorted: &mut [f64],
     n: usize,
     nf: f64,
     mut running_min: f64,
 ) {
     let mut bound_lifted = lifted_upper_bound(running_min);
-    let len = slots.len();
-    for (step, slot) in slots.iter_mut().rev().enumerate() {
+    let len = sorted.len();
+    for (step, slot) in sorted.iter_mut().rev().enumerate() {
         if running_min > 0.0_f64 {
             let rank = len - step;
-            let p: f64 = (**slot).into();
+            let p = *slot;
             if p == 0.0 {
                 running_min = p;
                 bound_lifted = 0.0;
@@ -73,7 +81,7 @@ fn bh_subnormal_prefix<T: Float, const LARGE: bool>(
                 }
             }
         }
-        **slot = T::from_f64(running_min);
+        *slot = running_min;
     }
 }
 

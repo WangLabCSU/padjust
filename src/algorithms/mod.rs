@@ -10,20 +10,19 @@ mod qvalue;
 mod sidak;
 mod two_stage;
 
-pub(crate) use benjamini_hochberg::benjamini_hochberg;
-pub(crate) use benjamini_yekutieli::benjamini_yekutieli;
+pub(crate) use benjamini_hochberg::{benjamini_hochberg, benjamini_hochberg_slice};
+pub(crate) use benjamini_yekutieli::{benjamini_yekutieli, benjamini_yekutieli_slice};
 pub(crate) use bonferroni::{bonferroni, bonferroni_iter};
-pub(crate) use hochberg::hochberg;
-pub(crate) use holm::holm;
-pub(crate) use holm_sidak::holm_sidak;
-pub(crate) use hommel::hommel;
+pub(crate) use hochberg::{hochberg, hochberg_slice};
+pub(crate) use holm::{holm, holm_slice};
+pub(crate) use holm_sidak::{holm_sidak, holm_sidak_slice};
+pub(crate) use hommel::{hommel, hommel_slice};
 pub(crate) use none::{none, none_iter};
 pub use qvalue::Pi0;
-pub(crate) use qvalue::qvalue;
+pub(crate) use qvalue::{qvalue, qvalue_slice};
 pub(crate) use sidak::{sidak, sidak_iter};
-pub(crate) use two_stage::{two_stage_bh, two_stage_bky};
+pub(crate) use two_stage::{two_stage_bh, two_stage_bh_slice, two_stage_bky, two_stage_bky_slice};
 
-use crate::Float;
 use crate::exact::{TieBreak, round_mul_div_u64, round_mul_usize};
 use crate::fma::fma;
 use crate::two_float::TwoFloat;
@@ -92,24 +91,16 @@ pub(super) fn lifted_upper_bound(running_min: f64) -> f64 {
 }
 
 /// Returns the count of leading subnormal entries (`< f64::MIN_POSITIVE`) in
-/// an ascending-sorted slice of non-negative validated slots.
+/// an ascending-sorted slice of non-negative validated p-values.
 #[inline]
-pub(super) fn subnormal_prefix_len<T: Float>(slots: &[&mut T]) -> usize {
-    if slots.is_empty() {
+pub(super) fn subnormal_prefix_len(sorted: &[f64]) -> usize {
+    if sorted.is_empty() || sorted[0] >= f64::MIN_POSITIVE {
         return 0;
     }
-    let first: f64 = (*slots[0]).into();
-    if first >= f64::MIN_POSITIVE {
-        return 0;
+    if sorted[sorted.len() - 1] < f64::MIN_POSITIVE {
+        return sorted.len();
     }
-    let last: f64 = (*slots[slots.len() - 1]).into();
-    if last < f64::MIN_POSITIVE {
-        return slots.len();
-    }
-    slots.partition_point(|s| {
-        let v: f64 = (**s).into();
-        v < f64::MIN_POSITIVE
-    })
+    sorted.partition_point(|&v| v < f64::MIN_POSITIVE)
 }
 
 // Branchless min/max/clamp helpers for inputs already guaranteed non-`NaN`.

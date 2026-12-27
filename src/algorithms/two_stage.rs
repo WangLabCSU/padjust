@@ -6,7 +6,7 @@ use crate::exact::{
 };
 use crate::fma::fma;
 use crate::two_float::TwoFloat;
-use crate::utils::apply_sorted_iter;
+use crate::utils::{apply_sorted_iter, apply_sorted_slice};
 use crate::{Error, Float};
 
 use super::{
@@ -14,12 +14,26 @@ use super::{
     max_non_nan, min_non_nan, scale_ratio_u64, upper_bound, usize_to_f64,
 };
 
+pub(crate) fn two_stage_bh_slice<T: Float>(
+    p: &mut [T],
+    explicit_n: Option<usize>,
+) -> Result<(), Error> {
+    apply_sorted_slice(p, explicit_n, two_stage_impl::<false>)
+}
+
 pub(crate) fn two_stage_bh<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
 where
     T: Float + 'a,
     I: Iterator<Item = &'a mut T>,
 {
-    apply_sorted_iter(iter, explicit_n, two_stage_impl::<T, false>)
+    apply_sorted_iter(iter, explicit_n, two_stage_impl::<false>)
+}
+
+pub(crate) fn two_stage_bky_slice<T: Float>(
+    p: &mut [T],
+    explicit_n: Option<usize>,
+) -> Result<(), Error> {
+    apply_sorted_slice(p, explicit_n, two_stage_impl::<true>)
 }
 
 pub(crate) fn two_stage_bky<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
@@ -27,50 +41,47 @@ where
     T: Float + 'a,
     I: Iterator<Item = &'a mut T>,
 {
-    apply_sorted_iter(iter, explicit_n, two_stage_impl::<T, true>)
+    apply_sorted_iter(iter, explicit_n, two_stage_impl::<true>)
 }
 
-fn two_stage_impl<T: Float, const BKY: bool>(slots: &mut [&mut T], n: usize) {
+fn two_stage_impl<const BKY: bool>(sorted: &mut [f64], n: usize) {
     #[cold]
-    fn two_stage_scale_large<T: Float, const BKY: bool>(slots: &mut [&mut T], n: usize) {
-        two_stage_scale::<T, BKY, true>(slots, n);
+    fn two_stage_scale_large<const BKY: bool>(sorted: &mut [f64], n: usize) {
+        two_stage_scale::<BKY, true>(sorted, n);
     }
 
-    if slots.last().is_none_or(|s| **s == T::ZERO) {
+    if sorted.last().is_none_or(|&s| s == 0.0) {
         return;
     }
     if is_large_usize(n) {
-        two_stage_scale_large::<T, BKY>(slots, n);
+        two_stage_scale_large::<BKY>(sorted, n);
     } else {
-        two_stage_scale::<T, BKY, false>(slots, n);
+        two_stage_scale::<BKY, false>(sorted, n);
     }
 }
 
 /// Find the smallest significance level that rejects each hypothesis in
-/// the sorted `slots`, capped at 1. `n` is the total number of tests.
+/// the sorted `sorted`, capped at 1. `n` is the total number of tests.
 ///
 /// The optimized two-pointer loop only moves `first_rank` toward zero, reducing
 /// the scan from `O(n²)` to `O(n)`.
 #[inline(never)]
-fn two_stage_scale<T: Float, const BKY: bool, const LARGE: bool>(slots: &mut [&mut T], n: usize) {
-    if n == slots.len() && !LARGE {
-        let p_max: f64 = (*slots[slots.len() - 1]).into();
-        if p_max < f64::MIN_POSITIVE {
-            two_stage_scale_subnormal::<T, BKY>(slots, n);
-            return;
-        }
+fn two_stage_scale<const BKY: bool, const LARGE: bool>(sorted: &mut [f64], n: usize) {
+    if n == sorted.len() && !LARGE && sorted[sorted.len() - 1] < f64::MIN_POSITIVE {
+        two_stage_scale_subnormal::<BKY>(sorted, n);
+        return;
     }
 
     let total_f = usize_to_f64::<LARGE>(n);
     let mut min_level = 1.0_f64;
     let (mut lo_bound, mut hi_bound) = ratio_bounds::<BKY>(min_level);
-    let mut first_rank = slots.len();
+    let mut first_rank = sorted.len();
 
     // Only the last missing p = 1 (at rank n) can lower the running minimum;
     // handle it once up front so the main loop needs no `Chain` or bounds checks.
-    if n > slots.len() {
-        advance_two_stage::<T, BKY, LARGE>(
-            slots,
+    if n > sorted.len() {
+        advance_two_stage::<BKY, LARGE>(
+            sorted,
             n,
             total_f,
             1.0,
@@ -82,11 +93,11 @@ fn two_stage_scale<T: Float, const BKY: bool, const LARGE: bool>(slots: &mut [&m
         );
     }
 
-    for i in (0..slots.len()).rev() {
-        let p: f64 = (*slots[i]).into();
+    for i in (0..sorted.len()).rev() {
+        let p = sorted[i];
         first_rank = first_rank.min(i);
-        advance_two_stage::<T, BKY, LARGE>(
-            slots,
+        advance_two_stage::<BKY, LARGE>(
+            sorted,
             n,
             total_f,
             p,
@@ -96,17 +107,17 @@ fn two_stage_scale<T: Float, const BKY: bool, const LARGE: bool>(slots: &mut [&m
             &mut lo_bound,
             &mut hi_bound,
         );
-        *slots[i] = T::from_f64(min_level);
+        sorted[i] = min_level;
     }
 }
 
 #[cold]
-fn two_stage_scale_subnormal<T: Float, const BKY: bool>(slots: &mut [&mut T], n: usize) {
+fn two_stage_scale_subnormal<const BKY: bool>(sorted: &mut [f64], n: usize) {
     let total_f = usize_to_f64::<false>(n);
     let mut min_level = 1.0_f64;
     let mut lo_lifted = f64::INFINITY;
     let mut hi_lifted = f64::INFINITY;
-    let mut first_rank = slots.len();
+    let mut first_rank = sorted.len();
 
     let update_lifted_bounds = |level: f64| -> (f64, f64) {
         if level >= f64::from_bits(((1023 - 256) as u64) << 52) {
@@ -129,8 +140,8 @@ fn two_stage_scale_subnormal<T: Float, const BKY: bool>(slots: &mut [&mut T], n:
         clamp_one(round_mul_div_u64(p, count, rank, tie))
     };
 
-    for i in (0..slots.len()).rev() {
-        let p: f64 = (*slots[i]).into();
+    for i in (0..sorted.len()).rev() {
+        let p = sorted[i];
         let p_lifted = lift_subnormal(p);
         let rank = i + 1;
         let rank_f = usize_to_f64::<false>(rank);
@@ -141,7 +152,7 @@ fn two_stage_scale_subnormal<T: Float, const BKY: bool>(slots: &mut [&mut T], n:
 
         while s_num <= hi_lifted * rank_f {
             while first_rank > 0 && s_num < lo_lifted * rank_f {
-                let first_p: f64 = (*slots[first_rank - 1]).into();
+                let first_p = sorted[first_rank - 1];
                 let f_lifted = lift_subnormal(first_p);
                 if f_lifted * total_f <= hi_lifted * usize_to_f64::<false>(first_rank) {
                     break;
@@ -160,7 +171,7 @@ fn two_stage_scale_subnormal<T: Float, const BKY: bool>(slots: &mut [&mut T], n:
                 (lo_lifted, hi_lifted) = update_lifted_bounds(min_level);
                 break;
             }
-            let first_p: f64 = (*slots[first_rank - 1]).into();
+            let first_p = sorted[first_rank - 1];
             let f_num = lift_subnormal(first_p) * total_f;
             let fr_f = usize_to_f64::<false>(first_rank);
             let lhs = f_num * rank_f;
@@ -202,7 +213,7 @@ fn two_stage_scale_subnormal<T: Float, const BKY: bool>(slots: &mut [&mut T], n:
             count_f = usize_to_f64::<false>(count);
             s_num = p_lifted * count_f;
         }
-        *slots[i] = T::from_f64(min_level);
+        sorted[i] = min_level;
     }
 }
 
@@ -212,8 +223,8 @@ fn two_stage_scale_subnormal<T: Float, const BKY: bool>(slots: &mut [&mut T], n:
     clippy::too_many_arguments,
     reason = "inner step shared by padding and main loop; inlining avoids pointer indirection"
 )]
-fn advance_two_stage<T: Float, const BKY: bool, const LARGE: bool>(
-    slots: &[&mut T],
+fn advance_two_stage<const BKY: bool, const LARGE: bool>(
+    sorted: &[f64],
     n: usize,
     total_f: f64,
     p: f64,
@@ -230,7 +241,7 @@ fn advance_two_stage<T: Float, const BKY: bool, const LARGE: bool>(
     while s_num <= *hi_bound * rank_f {
         // Fast-skip steps guaranteed to have `second < min_level <= first`.
         while *first_rank > 0 && s_num < *lo_bound * rank_f {
-            let first_p: f64 = (*slots[*first_rank - 1]).into();
+            let first_p = sorted[*first_rank - 1];
             if first_p * total_f <= *hi_bound * usize_to_f64::<LARGE>(*first_rank) {
                 break;
             }
@@ -252,7 +263,7 @@ fn advance_two_stage<T: Float, const BKY: bool, const LARGE: bool>(
         // Compare `first_ratio = first_p * n / first_rank` against
         // `second_ratio = p * count / rank` cheaply to avoid evaluating both
         // `stage_alpha` calls when only one determines the next `min_level`.
-        let first_p: f64 = (*slots[*first_rank - 1]).into();
+        let first_p = sorted[*first_rank - 1];
         let fr_f = usize_to_f64::<LARGE>(*first_rank);
         let f_num = first_p * total_f;
         if first_p == 0.0 {

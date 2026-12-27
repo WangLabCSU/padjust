@@ -1,56 +1,62 @@
 use crate::exact::{TieBreak, round_mul_usize};
-use crate::utils::apply_sorted_iter;
+use crate::utils::{apply_sorted_iter, apply_sorted_slice};
 use crate::{Error, Float};
 
 use super::{clamp_one, is_large_usize, max_non_nan, mul_usize_exact, subnormal_prefix_len};
+
+pub(crate) fn holm_slice<T: Float>(p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
+    apply_sorted_slice(p, explicit_n, holm_sorted)
+}
 
 pub(crate) fn holm<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
 where
     T: Float + 'a,
     I: Iterator<Item = &'a mut T>,
 {
-    apply_sorted_iter(iter, explicit_n, |slots, n| {
-        if slots.last().is_none_or(|s| **s == T::ZERO) {
-            return;
-        }
-        if is_large_usize(n) {
-            holm_impl::<T, true>(slots, n);
-        } else {
-            holm_impl::<T, false>(slots, n);
-        }
-    })
+    apply_sorted_iter(iter, explicit_n, holm_sorted)
 }
 
-fn holm_impl<T: Float, const LARGE: bool>(slots: &mut [&mut T], n: usize) {
+fn holm_sorted(sorted: &mut [f64], n: usize) {
+    if sorted.last().is_none_or(|&s| s == 0.0) {
+        return;
+    }
+    if is_large_usize(n) {
+        holm_impl::<true>(sorted, n);
+    } else {
+        holm_impl::<false>(sorted, n);
+    }
+}
+
+fn holm_impl<const LARGE: bool>(sorted: &mut [f64], n: usize) {
     // Holm (1979): step-down cumulative max of `factor * p` (`factor = n - step`), capped at `1.0`.
-    let sub_end = subnormal_prefix_len(slots);
+    let sub_end = subnormal_prefix_len(sorted);
     let mut running_max = if sub_end > 0 {
-        holm_subnormal_prefix(&mut slots[..sub_end], n)
+        holm_subnormal_prefix(&mut sorted[..sub_end], n)
     } else {
         0.0_f64
     };
-    for (step, slot) in slots[sub_end..].iter_mut().enumerate() {
+    for (step, slot) in sorted[sub_end..].iter_mut().enumerate() {
         if running_max < 1.0 {
-            let p: f64 = (**slot).into();
+            let p = *slot;
             running_max = max_non_nan(
                 running_max,
                 clamp_one(mul_usize_exact::<LARGE>(p, n - (sub_end + step))),
             );
         }
-        **slot = T::from_f64(running_max);
+        *slot = running_max;
     }
 }
 
 #[cold]
-fn holm_subnormal_prefix<T: Float>(slots: &mut [&mut T], n: usize) -> f64 {
+fn holm_subnormal_prefix(sorted: &mut [f64], n: usize) -> f64 {
     let mut running_max = 0.0_f64;
-    for (step, slot) in slots.iter_mut().enumerate() {
+    for (step, slot) in sorted.iter_mut().enumerate() {
         if running_max < 1.0 {
-            let p: f64 = (**slot).into();
+            let p = *slot;
             let scaled = round_mul_usize(p, n - step, TieBreak::ToEven);
             running_max = max_non_nan(running_max, clamp_one(scaled));
         }
-        **slot = T::from_f64(running_max);
+        *slot = running_max;
     }
     running_max
 }

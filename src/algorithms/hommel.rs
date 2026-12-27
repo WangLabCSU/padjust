@@ -4,7 +4,7 @@ use core::cmp::Ordering;
 use crate::exact::{
     TieBreak, cmp_prod_usize, hommel_convex_ge, round_mul_div_u64, round_mul_usize,
 };
-use crate::utils::apply_sorted_iter;
+use crate::utils::{apply_sorted_iter, apply_sorted_slice};
 use crate::{Error, Float};
 
 use super::hochberg::hochberg_impl;
@@ -12,6 +12,10 @@ use super::{
     clamp_one, is_large_usize, lift_subnormal, max_non_nan, min_non_nan, mul_usize_exact,
     scale_ratio_u64, unlift_subnormal, usize_to_f64,
 };
+
+pub(crate) fn hommel_slice<T: Float>(p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
+    apply_sorted_slice(p, explicit_n, hommel_impl)
+}
 
 pub(crate) fn hommel<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
 where
@@ -74,32 +78,32 @@ fn tangent_ge_exact(y_back: f64, dx_prev: usize, y_prev: f64, dx_back: usize) ->
 /// Uses an exact lower convex hull (Meijer, Krebs, & Goeman, 2019) so every
 /// tangent vertex is mathematically optimal in `O(slots.len())` time after
 /// sorting, without heuristic search windows or `O(n^2)` fallback.
-fn hommel_impl<T: Float>(slots: &mut [&mut T], n: usize) {
-    if n <= 1 || slots.last().is_none_or(|s| **s == T::ZERO) {
+fn hommel_impl(sorted: &mut [f64], n: usize) {
+    if n <= 1 || sorted.last().is_none_or(|&s| s == 0.0) {
         return;
     }
     if n == 2 {
-        hochberg_impl::<T, false>(slots, n);
+        hochberg_impl::<false>(sorted, n);
         return;
     }
     if is_large_usize(n) {
-        hommel_exact_hull::<T, true>(slots, n);
+        hommel_exact_hull::<true>(sorted, n);
     } else {
-        hommel_exact_hull::<T, false>(slots, n);
+        hommel_exact_hull::<false>(sorted, n);
     }
 }
 
 /// Phase 1: builds the exact lower convex hull of `(x, y)` and records the
 /// optimal `(denom, y_opt)` per window (`denom == 0` encodes `x_opt == n`).
-fn hommel_hull_caps<T: Float>(slots: &[&mut T], n: usize) -> Vec<(usize, f64)> {
-    let lp = slots.len();
+fn hommel_hull_caps(sorted: &[f64], n: usize) -> Vec<(usize, f64)> {
+    let lp = sorted.len();
     let mut hull: Vec<(usize, f64)> = Vec::with_capacity(lp.min(256));
     let mut head = 0_usize;
     let mut opt_caps: Vec<(usize, f64)> = Vec::with_capacity(lp);
 
     for m in (0..lp).rev() {
         let x_new = m + 1;
-        let y_new: f64 = (*slots[m]).into();
+        let y_new = sorted[m];
 
         // Compact dead prefix once only one point remains.
         if head >= 64 && hull.len() - head == 1 {
@@ -138,24 +142,20 @@ fn hommel_hull_caps<T: Float>(slots: &[&mut T], n: usize) -> Vec<(usize, f64)> {
     opt_caps
 }
 
-fn hommel_exact_hull<T: Float, const LARGE: bool>(slots: &mut [&mut T], n: usize) {
-    let lp = slots.len();
+fn hommel_exact_hull<const LARGE: bool>(sorted: &mut [f64], n: usize) {
+    let lp = sorted.len();
     let pad = n - lp;
 
     // The final candidate at rank `n` always simplifies to `p_max`
-    // (`slots[lp - 1]` when `pad == 0`, or an implicit `1.0` when `pad > 0`).
-    let p_max = if pad == 0 {
-        (*slots[lp - 1]).into()
-    } else {
-        1.0
-    };
+    // (`sorted[lp - 1]` when `pad == 0`, or an implicit `1.0` when `pad > 0`).
+    let p_max = if pad == 0 { sorted[lp - 1] } else { 1.0 };
 
     if p_max < f64::MIN_POSITIVE {
-        hommel_exact_hull_subnormal::<T, LARGE>(slots, n, p_max);
+        hommel_exact_hull_subnormal::<LARGE>(sorted, n, p_max);
         return;
     }
 
-    let opt_caps = hommel_hull_caps(slots, n);
+    let opt_caps = hommel_hull_caps(sorted, n);
 
     // Phase 2: `c_j` is monotonically non-increasing in `j`, so `suffix_max` is
     // always the cap at `pad + suffix_start + 1`, evaluated lazily only when a
@@ -173,8 +173,8 @@ fn hommel_exact_hull<T: Float, const LARGE: bool>(slots: &mut [&mut T], n: usize
     let mut suffix_start = lp;
     let mut suffix_max = 0.0_f64;
     let mut suffix_dirty = false;
-    for slot in slots.iter_mut() {
-        let val: f64 = (**slot).into();
+    for slot in sorted.iter_mut() {
+        let val = *slot;
         while suffix_start > 0 {
             let idx = suffix_start - 1;
             let j = pad + suffix_start;
@@ -220,22 +220,22 @@ fn hommel_exact_hull<T: Float, const LARGE: bool>(slots: &mut [&mut T], n: usize
         let j_final = pad + suffix_start;
         let scaled = mul_usize_exact::<LARGE>(val, j_final);
         let adjusted = max_non_nan(scaled, suffix_max);
-        **slot = T::from_f64(clamp_one(adjusted));
+        *slot = clamp_one(adjusted);
     }
 }
 
 /// Phase 1 (subnormal): builds the exact lower convex hull on `2^768`-lifted
 /// values so every homogeneous predicate runs in normal `f64` without assists.
 #[cold]
-fn hommel_hull_caps_subnormal<T: Float>(slots: &[&mut T], n: usize) -> Vec<(usize, f64)> {
-    let lp = slots.len();
+fn hommel_hull_caps_subnormal(sorted: &[f64], n: usize) -> Vec<(usize, f64)> {
+    let lp = sorted.len();
     let mut hull: Vec<(usize, f64)> = Vec::with_capacity(lp.min(256));
     let mut head = 0_usize;
     let mut opt_caps: Vec<(usize, f64)> = Vec::with_capacity(lp);
 
     for m in (0..lp).rev() {
         let x_new = m + 1;
-        let y_new = lift_subnormal((*slots[m]).into());
+        let y_new = lift_subnormal(sorted[m]);
 
         if head >= 64 && hull.len() - head == 1 {
             hull[0] = hull[head];
@@ -277,14 +277,10 @@ fn hommel_hull_caps_subnormal<T: Float>(slots: &[&mut T], n: usize) -> Vec<(usiz
 /// all homogeneous hull and tangent comparisons exactly while avoiding x86
 /// subnormal FP microcode assists.
 #[cold]
-fn hommel_exact_hull_subnormal<T: Float, const LARGE: bool>(
-    slots: &mut [&mut T],
-    n: usize,
-    p_max: f64,
-) {
-    let lp = slots.len();
+fn hommel_exact_hull_subnormal<const LARGE: bool>(sorted: &mut [f64], n: usize, p_max: f64) {
+    let lp = sorted.len();
     let p_max_lifted = lift_subnormal(p_max);
-    let opt_caps = hommel_hull_caps_subnormal(slots, n);
+    let opt_caps = hommel_hull_caps_subnormal(sorted, n);
 
     let cap_at = |idx: usize| -> f64 {
         let (denom, y_opt_lifted) = opt_caps[idx];
@@ -302,8 +298,8 @@ fn hommel_exact_hull_subnormal<T: Float, const LARGE: bool>(
     let mut suffix_start = lp;
     let mut suffix_max = 0.0_f64;
     let mut suffix_dirty = false;
-    for slot in slots.iter_mut() {
-        let val: f64 = (**slot).into();
+    for slot in sorted.iter_mut() {
+        let val = *slot;
         let val_lifted = lift_subnormal(val);
         while suffix_start > 0 {
             let idx = suffix_start - 1;
@@ -363,7 +359,7 @@ fn hommel_exact_hull_subnormal<T: Float, const LARGE: bool>(
         }
         let scaled = round_mul_usize(val, suffix_start, TieBreak::ToEven);
         let adjusted = max_non_nan(scaled, suffix_max);
-        **slot = T::from_f64(clamp_one(adjusted));
+        *slot = clamp_one(adjusted);
     }
 }
 

@@ -269,10 +269,18 @@ impl Method {
     #[inline]
     fn dispatch<T: Float>(self, p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
         match self {
+            Self::BenjaminiHochberg => algorithms::benjamini_hochberg_slice(p, explicit_n),
             Self::Bonferroni => algorithms::bonferroni(p, explicit_n),
+            Self::Holm => algorithms::holm_slice(p, explicit_n),
+            Self::QValue(pi0) => algorithms::qvalue_slice(p, explicit_n, pi0),
+            Self::BenjaminiYekutieli => algorithms::benjamini_yekutieli_slice(p, explicit_n),
             Self::Sidak => algorithms::sidak(p, explicit_n),
+            Self::HolmSidak => algorithms::holm_sidak_slice(p, explicit_n),
+            Self::Hochberg => algorithms::hochberg_slice(p, explicit_n),
+            Self::Hommel => algorithms::hommel_slice(p, explicit_n),
+            Self::TwoStageBH => algorithms::two_stage_bh_slice(p, explicit_n),
+            Self::TwoStageBKY => algorithms::two_stage_bky_slice(p, explicit_n),
             Self::None => algorithms::none(p, explicit_n),
-            other => other.dispatch_iter(p.iter_mut(), explicit_n),
         }
     }
 

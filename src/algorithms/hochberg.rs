@@ -1,54 +1,63 @@
 use crate::exact::{TieBreak, round_mul_usize};
-use crate::utils::apply_sorted_iter;
+use crate::utils::{apply_sorted_iter, apply_sorted_slice};
 use crate::{Error, Float};
 
 use super::{is_large_usize, min_non_nan, mul_usize_exact, subnormal_prefix_len};
+
+pub(crate) fn hochberg_slice<T: Float>(
+    p: &mut [T],
+    explicit_n: Option<usize>,
+) -> Result<(), Error> {
+    apply_sorted_slice(p, explicit_n, hochberg_sorted)
+}
 
 pub(crate) fn hochberg<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
 where
     T: Float + 'a,
     I: Iterator<Item = &'a mut T>,
 {
-    apply_sorted_iter(iter, explicit_n, |slots, n| {
-        if slots.last().is_none_or(|s| **s == T::ZERO) {
-            return;
-        }
-        if is_large_usize(n) {
-            hochberg_impl::<T, true>(slots, n);
-        } else {
-            hochberg_impl::<T, false>(slots, n);
-        }
-    })
+    apply_sorted_iter(iter, explicit_n, hochberg_sorted)
 }
 
-pub(super) fn hochberg_impl<T: Float, const LARGE: bool>(slots: &mut [&mut T], n: usize) {
-    let lp = slots.len();
+fn hochberg_sorted(sorted: &mut [f64], n: usize) {
+    if sorted.last().is_none_or(|&s| s == 0.0) {
+        return;
+    }
+    if is_large_usize(n) {
+        hochberg_impl::<true>(sorted, n);
+    } else {
+        hochberg_impl::<false>(sorted, n);
+    }
+}
+
+pub(super) fn hochberg_impl<const LARGE: bool>(sorted: &mut [f64], n: usize) {
+    let lp = sorted.len();
     let base = n - lp + 1;
-    let sub_end = subnormal_prefix_len(slots);
+    let sub_end = subnormal_prefix_len(sorted);
     let mut running_min = 1.0_f64;
     // Hochberg (1988): step-up reverse cumulative min of `factor * p` (capped at `1.0`),
     // where `factor = (n - lp + 1) + step` grows toward `n` as rank decreases.
-    for (step, slot) in slots[sub_end..].iter_mut().rev().enumerate() {
+    for (step, slot) in sorted[sub_end..].iter_mut().rev().enumerate() {
         if running_min > 0.0_f64 {
-            let p: f64 = (**slot).into();
+            let p = *slot;
             running_min = min_non_nan(running_min, mul_usize_exact::<LARGE>(p, base + step));
         }
-        **slot = T::from_f64(running_min);
+        *slot = running_min;
     }
     if sub_end > 0 {
-        hochberg_subnormal_prefix(&mut slots[..sub_end], n - sub_end + 1, running_min);
+        hochberg_subnormal_prefix(&mut sorted[..sub_end], n - sub_end + 1, running_min);
     }
 }
 
 #[cold]
-fn hochberg_subnormal_prefix<T: Float>(slots: &mut [&mut T], base: usize, mut running_min: f64) {
-    for (step, slot) in slots.iter_mut().rev().enumerate() {
+fn hochberg_subnormal_prefix(sorted: &mut [f64], base: usize, mut running_min: f64) {
+    for (step, slot) in sorted.iter_mut().rev().enumerate() {
         if running_min > 0.0_f64 {
-            let p: f64 = (**slot).into();
+            let p = *slot;
             let scaled = round_mul_usize(p, base + step, TieBreak::ToEven);
             running_min = min_non_nan(running_min, scaled);
         }
-        **slot = T::from_f64(running_min);
+        *slot = running_min;
     }
 }
 

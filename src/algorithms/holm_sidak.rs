@@ -1,8 +1,15 @@
-use crate::utils::apply_sorted_iter;
+use crate::utils::{apply_sorted_iter, apply_sorted_slice};
 use crate::{Error, Float};
 
 use super::max_non_nan;
 use super::sidak::sidak_scale;
+
+pub(crate) fn holm_sidak_slice<T: Float>(
+    p: &mut [T],
+    explicit_n: Option<usize>,
+) -> Result<(), Error> {
+    apply_sorted_slice(p, explicit_n, holm_sidak_impl)
+}
 
 pub(crate) fn holm_sidak<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
 where
@@ -12,19 +19,19 @@ where
     apply_sorted_iter(iter, explicit_n, holm_sidak_impl)
 }
 
-fn holm_sidak_impl<T: Float>(slots: &mut [&mut T], n: usize) {
-    if n <= 1 || slots.last().is_none_or(|s| **s == T::ZERO) {
+fn holm_sidak_impl(sorted: &mut [f64], n: usize) {
+    if n <= 1 || sorted.last().is_none_or(|&s| s == 0.0) {
         return;
     }
     // Holm–Šidák: step-down cumulative max of `1 - (1 - p)^exp` (`exp = n - step`).
     let mut running_max = 0.0_f64;
-    for (step, slot) in slots.iter_mut().enumerate() {
+    for (step, slot) in sorted.iter_mut().enumerate() {
         if running_max < 1.0 {
-            let p: f64 = (**slot).into();
+            let p = *slot;
             let exp = n - step;
             running_max = max_non_nan(running_max, sidak_scale(p, exp));
         }
-        **slot = T::from_f64(running_max);
+        *slot = running_max;
     }
 }
 

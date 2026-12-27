@@ -148,8 +148,7 @@ impl BigUint {
         debug_assert!(self >= rhs, "BigUint::sub underflow");
         let mut out = Vec::with_capacity(self.limbs.len());
         let mut borrow = 0_u64;
-        for i in 0..self.limbs.len() {
-            let a = self.limbs[i];
+        for (i, &a) in self.limbs.iter().enumerate() {
             let b = *rhs.limbs.get(i).unwrap_or(&0);
             let (d1, b1) = a.overflowing_sub(b);
             let (d2, b2) = d1.overflowing_sub(borrow);
