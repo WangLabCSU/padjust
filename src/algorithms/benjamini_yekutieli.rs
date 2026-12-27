@@ -1,14 +1,16 @@
 use alloc::vec;
 
-use crate::exact::{BigUint, TieBreak, decompose_pos, round_big_ratio};
+use crate::big_uint::BigUint;
+use crate::exact::{TieBreak, decompose_pos, round_big_ratio};
 use crate::fma::fma;
 use crate::two_float::TwoFloat;
 use crate::utils::apply_sorted_iter;
 use crate::{Error, Float};
 
 use super::{
-    clamp_one, is_large_usize, min_non_nan, scale_two_float_by_f64_ziv, scale_two_float_ziv,
-    upper_bound, usize_to_f64,
+    clamp_one, is_large_usize, lift_subnormal, lifted_upper_bound, min_non_nan,
+    scale_two_float_by_f64_ziv, scale_two_float_by_f64_ziv_lifted, scale_two_float_ziv,
+    subnormal_prefix_len, upper_bound, usize_to_f64,
 };
 
 const DIRECT_SUM_LIMIT: usize = 64;
@@ -158,10 +160,11 @@ fn by_large_n<T: Float, const LARGE_RANK: bool>(slots: &mut [&mut T], n: usize) 
     };
     let scale_hi = scale.hi();
     let lp = slots.len();
+    let sub_end = subnormal_prefix_len(slots);
     let mut running_min = 1.0_f64;
     let mut bound = upper_bound(running_min);
 
-    for (step, slot) in slots.iter_mut().rev().enumerate() {
+    for (step, slot) in slots[sub_end..].iter_mut().rev().enumerate() {
         if running_min > 0.0_f64 {
             let rank = lp - step;
             let p: f64 = (**slot).into();
@@ -177,6 +180,46 @@ fn by_large_n<T: Float, const LARGE_RANK: bool>(slots: &mut [&mut T], n: usize) 
                 let candidate = approx.unwrap_or_else(|| by_large_exact_ziv(p, n, rank));
                 running_min = min_non_nan(running_min, clamp_one(candidate));
                 bound = upper_bound(running_min);
+            }
+        }
+        **slot = T::from_f64(running_min);
+    }
+    if sub_end > 0 {
+        by_large_subnormal_prefix::<T, LARGE_RANK>(&mut slots[..sub_end], n, scale, running_min);
+    }
+}
+
+#[cold]
+fn by_large_subnormal_prefix<T: Float, const LARGE_RANK: bool>(
+    slots: &mut [&mut T],
+    n: usize,
+    scale: TwoFloat,
+    mut running_min: f64,
+) {
+    let scale_hi = scale.hi();
+    let mut bound_lifted = lifted_upper_bound(running_min);
+    let len = slots.len();
+
+    for (step, slot) in slots.iter_mut().rev().enumerate() {
+        if running_min > 0.0_f64 {
+            let rank = len - step;
+            let p: f64 = (**slot).into();
+            if p == 0.0 {
+                running_min = p;
+                bound_lifted = 0.0;
+            } else {
+                let p_lifted = lift_subnormal(p);
+                let rank_f64 = usize_to_f64::<LARGE_RANK>(rank);
+                if p_lifted * scale_hi <= bound_lifted * rank_f64 {
+                    let approx = if LARGE_RANK {
+                        scale_two_float_ziv(p, scale, TwoFloat::from(rank), 128.0)
+                    } else {
+                        scale_two_float_by_f64_ziv_lifted(p_lifted, scale, rank_f64, 128.0)
+                    };
+                    let candidate = approx.unwrap_or_else(|| by_large_exact_ziv(p, n, rank));
+                    running_min = min_non_nan(running_min, clamp_one(candidate));
+                    bound_lifted = lifted_upper_bound(running_min);
+                }
             }
         }
         **slot = T::from_f64(running_min);

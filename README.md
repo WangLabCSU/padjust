@@ -1,29 +1,50 @@
 # padjust
 
-`padjust` is a Rust library for multiple testing correction. Its primary goal
-is to compute adjusted p-values as accurately as possible while maintaining
-high performance.
+`padjust` is a Rust library for multiple testing correction that computes
+**correctly rounded `f64` adjusted p-values (IEEE 754 round-to-nearest-even,
+≤ 0.5 ULP)** across all supported methods while maintaining high performance.
 
 All methods work in place on slices or iterators of mutable references.
-They compute in `f64` and round `f32` results only on write-back.
-On slices, `Bonferroni`, `Sidak`, and `None` need no heap allocation.
+On slices, `Bonferroni`, `Sidak`, and `None` need no heap allocation on the
+fast path.
 
 ## Methods
 
-| Variant                      | Controls | Time complexity                        |
-| ---------------------------- | -------- | -------------------------------------- |
-| `Method::Bonferroni`         | FWER     | $O(n)$                                 |
-| `Method::Sidak`              | FWER     | $O(n \log n)$                          |
-| `Method::Holm`               | FWER     | $O(n \log n)$                          |
-| `Method::HolmSidak`          | FWER     | $O(n \log n)$                          |
-| `Method::Hochberg`           | FWER     | $O(n \log n)$                          |
-| `Method::Hommel`             | FWER     | $O(n \log n)$<br>$O(n^2)$ (worst case) |
-| `Method::BenjaminiHochberg`  | FDR      | $O(n \log n)$                          |
-| `Method::BenjaminiYekutieli` | FDR      | $O(n \log n)$                          |
-| `Method::QValue(Pi0)`        | FDR      | $O(n \log n)$                          |
-| `Method::TwoStageBH`         | FDR      | $O(n \log n)$                          |
-| `Method::TwoStageBKY`        | FDR      | $O(n \log n)$                          |
-| `Method::None`               | —        | $O(n)$                                 |
+| Variant                      | Controls | Time complexity |
+| ---------------------------- | -------- | --------------- |
+| `Method::Bonferroni`         | FWER     | $O(n)$          |
+| `Method::Sidak`              | FWER     | $O(n \log n)$   |
+| `Method::Holm`               | FWER     | $O(n \log n)$   |
+| `Method::HolmSidak`          | FWER     | $O(n \log n)$   |
+| `Method::Hochberg`           | FWER     | $O(n \log n)$   |
+| `Method::Hommel`             | FWER     | $O(n \log n)$   |
+| `Method::BenjaminiHochberg`  | FDR      | $O(n \log n)$   |
+| `Method::BenjaminiYekutieli` | FDR      | $O(n \log n)$   |
+| `Method::QValue(Pi0)`        | FDR      | $O(n \log n)$   |
+| `Method::TwoStageBH`         | FDR      | $O(n \log n)$   |
+| `Method::TwoStageBKY`        | FDR      | $O(n \log n)$   |
+| `Method::None`               | —        | $O(n)$          |
+
+## Precision
+
+Every method guarantees **correctly rounded `f64` output** (IEEE 754
+round-to-nearest-even, ≤ 0.5 ULP) over all finite `f64` inputs in `[0.0, 1.0]`
+(both normal and subnormal):
+
+- **Error-bounded fast paths**: normal inputs use certified double-double
+  (`TwoFloat`), Taylor, and table-driven Ziv enclosures with rigorous error
+  bounds, and subnormal inputs use bit-lifted normal arithmetic to avoid x86
+  subnormal microcode traps.
+- **Exact fallbacks**: ambiguous midpoints and extreme exponents fall back to
+  exact `u128` / `BigUint` rational arithmetic (for `BH`, `Hommel`, `TwoStageBH`,
+  `TwoStageBKY`, `QValue`, and small-`n` `BY`) or unbounded adaptive-precision
+  Ziv refinement (for large-`n` `BY`, `Sidak`, and `HolmSidak`).
+- **`Method::QValue`**: the $\lambda$ grid (`0.05, 0.10, ..., 0.95`) and cubic
+  smoothing spline weights matching Bioconductor `qvalue` are treated as exact
+  `f64` constants, and all subsequent arithmetic (including bootstrap MSE
+  comparisons and smoother evaluation) is exact.
+- **`f32` inputs**: computed to the correctly rounded `f64` value (preserving
+  counts $n > 2^{24}$) and rounded to `f32` on write-back.
 
 ## Usage
 
@@ -55,8 +76,10 @@ assert_eq!(method.to_string(), "BH");
 
 ## R compatibility
 
-Methods shared with R's `stats::p.adjust` agree up to floating-point rounding.
-`NaN` values stay in place and do not count toward the default `n`.
+Methods shared with R's `stats::p.adjust` and Bioconductor's `qvalue` agree up
+to R's floating-point rounding (where R can drift by 1 or more ULP on extreme
+p-values or ill-conditioned ratios, `padjust` returns the correctly rounded
+`f64` value). `NaN` values stay in place and do not count toward the default `n`.
 
 ## `no_std`
 

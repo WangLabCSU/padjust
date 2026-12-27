@@ -1,11 +1,22 @@
-//! Multiple-testing p-value adjustment in Rust.
+//! Multiple-testing p-value adjustment in Rust with correctly rounded `f64` precision.
 //!
 //! Use [`Method::adjust`] for slices or [`Method::adjust_iter`] for iterators
 //! of mutable references. Both adjust p-values in place and leave `NaN` values
 //! untouched. By default, `n` is the number of non-`NaN` p-values.
 //!
-//! All methods compute in `f64` and round `f32` results only on write-back.
-//! The crate supports `no_std` with `alloc`.
+//! # Precision
+//!
+//! Every method computes the **correctly rounded `f64` result** (IEEE 754
+//! round-to-nearest-even, ≤ 0.5 ULP) across all finite `f64` inputs in
+//! `[0.0, 1.0]` (both normal and subnormal). Fast paths use error-bounded
+//! enclosures and fall back to exact rational (`u128` / `BigUint`) or unbounded
+//! adaptive-precision Ziv refinement whenever a result is near an `f64`
+//! midpoint. For [`Method::QValue`], the Bioconductor `lambda` grid and cubic
+//! smoothing spline weights are treated as exact `f64` constants with exact
+//! arithmetic thereafter.
+//!
+//! `f32` inputs are computed to the correctly rounded `f64` value and rounded
+//! to `f32` on write-back. The crate supports `no_std` with `alloc`.
 //!
 //! # Methods
 //!
@@ -71,6 +82,7 @@ use core::fmt;
 use core::str::FromStr;
 
 mod algorithms;
+mod big_uint;
 mod error;
 mod exact;
 mod float;

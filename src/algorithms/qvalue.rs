@@ -2,17 +2,18 @@ use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 use core::mem;
 
-use crate::exact::{
-    BigUint, TieBreak, cmp_prod_usize, decompose_pos, round_big_ratio, round_ratio_u128,
-};
+use crate::big_uint::BigUint;
+use crate::exact::{TieBreak, cmp_prod_usize, decompose_pos, round_big_ratio, round_ratio_u128};
 use crate::two_float::TwoFloat;
 use crate::utils::apply_sorted_iter;
 use crate::{Error, Float};
 
 use super::benjamini_hochberg::benjamini_hochberg_sorted;
 use super::{
-    clamp_one, is_large_usize, min_non_nan, scale_f64_by_two_float_ziv, scale_ratio_u64,
-    scale_two_float_by_f64_ziv, scale_two_float_ziv, upper_bound, usize_to_f64,
+    clamp_one, is_large_usize, lift_subnormal, lifted_upper_bound, min_non_nan,
+    scale_f64_by_two_float_ziv, scale_ratio_u64, scale_two_float_by_f64_ziv,
+    scale_two_float_by_f64_ziv_lifted, scale_two_float_ziv, subnormal_prefix_len, upper_bound,
+    usize_to_f64,
 };
 
 /// Validated estimator for the proportion of true null hypotheses `pi0` used
@@ -255,26 +256,41 @@ fn grid_counts<T: Float>(sorted: &[&mut T], n: usize) -> [usize; 19] {
 }
 
 fn qvalue_fixed<T: Float>(slots: &mut [&mut T], n: usize, pi0: f64) {
+    #[cold]
+    fn qvalue_fixed_large<T: Float>(slots: &mut [&mut T], n: usize, pi0: f64) {
+        qvalue_fixed_impl::<T, true>(slots, n, pi0);
+    }
+
     if pi0.to_bits() == 1.0_f64.to_bits() {
         return benjamini_hochberg_sorted(slots, n);
     }
-    let scale = TwoFloat::from(pi0) * TwoFloat::from(n);
+    if is_large_usize(slots.len()) {
+        qvalue_fixed_large(slots, n, pi0);
+    } else {
+        qvalue_fixed_impl::<T, false>(slots, n, pi0);
+    }
+}
+
+#[inline(never)]
+fn qvalue_fixed_impl<T: Float, const LARGE_RANK: bool>(slots: &mut [&mut T], n: usize, pi0: f64) {
+    let scale = if is_large_usize(n) {
+        TwoFloat::from(pi0) * TwoFloat::from(n)
+    } else {
+        TwoFloat::new_mul_with_fma(pi0, usize_to_f64::<false>(n))
+    };
+    let scale_hi = scale.hi();
     let lp = slots.len();
-    let large_rank = is_large_usize(lp);
+    let sub_end = subnormal_prefix_len(slots);
     let mut running_min = pi0;
     let mut bound = upper_bound(running_min);
 
-    for (step, slot) in slots.iter_mut().rev().enumerate() {
+    for (step, slot) in slots[sub_end..].iter_mut().rev().enumerate() {
         if running_min > 0.0_f64 {
             let rank = lp - step;
             let p: f64 = (**slot).into();
-            let rank_f64 = if large_rank {
-                rank as f64
-            } else {
-                usize_to_f64::<false>(rank)
-            };
-            if p * scale.hi() <= bound * rank_f64 {
-                let candidate = if large_rank {
+            let rank_f64 = usize_to_f64::<LARGE_RANK>(rank);
+            if p * scale_hi <= bound * rank_f64 {
+                let candidate = if LARGE_RANK {
                     scale_two_float_ziv(p, scale, TwoFloat::from(rank), 64.0)
                 } else {
                     scale_two_float_by_f64_ziv(p, scale, rank_f64, 64.0)
@@ -282,6 +298,52 @@ fn qvalue_fixed<T: Float>(slots: &mut [&mut T], n: usize, pi0: f64) {
                 .unwrap_or_else(|| qvalue_fixed_exact(p, pi0, n, rank));
                 running_min = min_non_nan(running_min, candidate);
                 bound = upper_bound(running_min);
+            }
+        }
+        **slot = T::from_f64(running_min);
+    }
+    if sub_end > 0 {
+        qvalue_fixed_subnormal_prefix::<T, LARGE_RANK>(
+            &mut slots[..sub_end],
+            n,
+            pi0,
+            scale,
+            running_min,
+        );
+    }
+}
+
+#[cold]
+fn qvalue_fixed_subnormal_prefix<T: Float, const LARGE_RANK: bool>(
+    slots: &mut [&mut T],
+    n: usize,
+    pi0: f64,
+    scale: TwoFloat,
+    mut running_min: f64,
+) {
+    let scale_hi = scale.hi();
+    let mut bound_lifted = lifted_upper_bound(running_min);
+    let len = slots.len();
+    for (step, slot) in slots.iter_mut().rev().enumerate() {
+        if running_min > 0.0_f64 {
+            let rank = len - step;
+            let p: f64 = (**slot).into();
+            if p == 0.0 {
+                running_min = p;
+                bound_lifted = 0.0;
+            } else {
+                let p_lifted = lift_subnormal(p);
+                let rank_f64 = usize_to_f64::<LARGE_RANK>(rank);
+                if p_lifted * scale_hi <= bound_lifted * rank_f64 {
+                    let candidate = if LARGE_RANK {
+                        scale_two_float_ziv(p, scale, TwoFloat::from(rank), 64.0)
+                    } else {
+                        scale_two_float_by_f64_ziv_lifted(p_lifted, scale, rank_f64, 64.0)
+                    }
+                    .unwrap_or_else(|| qvalue_fixed_exact(p, pi0, n, rank));
+                    running_min = min_non_nan(running_min, candidate);
+                    bound_lifted = lifted_upper_bound(running_min);
+                }
             }
         }
         **slot = T::from_f64(running_min);

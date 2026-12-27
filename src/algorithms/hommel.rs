@@ -1,14 +1,16 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::exact::{cmp_prod_usize, hommel_convex_ge};
+use crate::exact::{
+    TieBreak, cmp_prod_usize, hommel_convex_ge, round_mul_div_u64, round_mul_usize,
+};
 use crate::utils::apply_sorted_iter;
 use crate::{Error, Float};
 
 use super::hochberg::hochberg_impl;
 use super::{
-    clamp_one, is_large_usize, max_non_nan, min_non_nan, mul_usize_exact, scale_ratio_u64,
-    usize_to_f64,
+    clamp_one, is_large_usize, lift_subnormal, max_non_nan, min_non_nan, mul_usize_exact,
+    scale_ratio_u64, unlift_subnormal, usize_to_f64,
 };
 
 pub(crate) fn hommel<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
@@ -23,6 +25,9 @@ where
 /// Uses a fast `f64` filter and falls back to exact 256-bit arithmetic near collinearity.
 #[inline]
 fn convex_ge(y_new: f64, y_a: f64, y_b: f64, dx_a: usize, dx_b: usize) -> bool {
+    if y_new.to_bits() == y_a.to_bits() {
+        return y_b.to_bits() == y_a.to_bits();
+    }
     let lhs = (y_a - y_new) * (dx_b as f64);
     let rhs = (y_b - y_a) * (dx_a as f64);
     let tol = 8.0 * f64::EPSILON;
@@ -43,6 +48,9 @@ fn convex_ge_exact(y_new: f64, y_a: f64, y_b: f64, dx_a: usize, dx_b: usize) -> 
 /// Exact tangent predicate: `y_back * dx_prev >= y_prev * dx_back`.
 #[inline]
 fn tangent_ge(y_back: f64, dx_prev: usize, y_prev: f64, dx_back: usize) -> bool {
+    if y_back.to_bits() == y_prev.to_bits() {
+        return y_back == 0.0 || dx_prev >= dx_back;
+    }
     let lhs = y_back * (dx_prev as f64);
     let rhs = y_prev * (dx_back as f64);
     let tol = 4.0 * f64::EPSILON;
@@ -142,6 +150,11 @@ fn hommel_exact_hull<T: Float, const LARGE: bool>(slots: &mut [&mut T], n: usize
         1.0
     };
 
+    if p_max < f64::MIN_POSITIVE {
+        hommel_exact_hull_subnormal::<T, LARGE>(slots, n, p_max);
+        return;
+    }
+
     let opt_caps = hommel_hull_caps(slots, n);
 
     // Phase 2: `c_j` is monotonically non-increasing in `j`, so `suffix_max` is
@@ -206,6 +219,149 @@ fn hommel_exact_hull<T: Float, const LARGE: bool>(slots: &mut [&mut T], n: usize
         }
         let j_final = pad + suffix_start;
         let scaled = mul_usize_exact::<LARGE>(val, j_final);
+        let adjusted = max_non_nan(scaled, suffix_max);
+        **slot = T::from_f64(clamp_one(adjusted));
+    }
+}
+
+/// Phase 1 (subnormal): builds the exact lower convex hull on `2^768`-lifted
+/// values so every homogeneous predicate runs in normal `f64` without assists.
+#[cold]
+fn hommel_hull_caps_subnormal<T: Float>(slots: &[&mut T], n: usize) -> Vec<(usize, f64)> {
+    let lp = slots.len();
+    let mut hull: Vec<(usize, f64)> = Vec::with_capacity(lp.min(256));
+    let mut head = 0_usize;
+    let mut opt_caps: Vec<(usize, f64)> = Vec::with_capacity(lp);
+
+    for m in (0..lp).rev() {
+        let x_new = m + 1;
+        let y_new = lift_subnormal((*slots[m]).into());
+
+        if head >= 64 && hull.len() - head == 1 {
+            hull[0] = hull[head];
+            hull.truncate(1);
+            head = 0;
+        }
+
+        while hull.len() - head >= 2 {
+            let len = hull.len();
+            let (x_a, y_a) = hull[len - 1];
+            let (x_b, y_b) = hull[len - 2];
+            if convex_ge(y_new, y_a, y_b, x_a - x_new, x_b - x_a) {
+                hull.pop();
+            } else {
+                break;
+            }
+        }
+        hull.push((x_new, y_new));
+
+        while hull.len() - head >= 2 {
+            let (x_back, y_back) = hull[head];
+            let (x_prev, y_prev) = hull[head + 1];
+            if tangent_ge(y_back, x_prev - m, y_prev, x_back - m) {
+                head += 1;
+            } else {
+                break;
+            }
+        }
+
+        let (x_opt, y_opt) = hull[head];
+        let denom = if x_opt == n { 0 } else { x_opt - m };
+        opt_caps.push((denom, y_opt));
+    }
+    opt_caps
+}
+
+/// Subnormal-free Hommel exact hull for arrays whose maximum element is
+/// `< f64::MIN_POSITIVE` (`pad == 0`). Lifting every `y` by `2^768` preserves
+/// all homogeneous hull and tangent comparisons exactly while avoiding x86
+/// subnormal FP microcode assists.
+#[cold]
+fn hommel_exact_hull_subnormal<T: Float, const LARGE: bool>(
+    slots: &mut [&mut T],
+    n: usize,
+    p_max: f64,
+) {
+    let lp = slots.len();
+    let p_max_lifted = lift_subnormal(p_max);
+    let opt_caps = hommel_hull_caps_subnormal(slots, n);
+
+    let cap_at = |idx: usize| -> f64 {
+        let (denom, y_opt_lifted) = opt_caps[idx];
+        if denom == 0 {
+            p_max
+        } else {
+            let y_opt = unlift_subnormal(y_opt_lifted);
+            min_non_nan(
+                p_max,
+                round_mul_div_u64(y_opt, idx + 1, denom, TieBreak::ToEven),
+            )
+        }
+    };
+
+    let mut suffix_start = lp;
+    let mut suffix_max = 0.0_f64;
+    let mut suffix_dirty = false;
+    for slot in slots.iter_mut() {
+        let val: f64 = (**slot).into();
+        let val_lifted = lift_subnormal(val);
+        while suffix_start > 0 {
+            let idx = suffix_start - 1;
+            let j = suffix_start;
+            let (denom, y_opt_lifted) = opt_caps[idx];
+            if denom == 0 {
+                if !LARGE {
+                    let scaled_lifted = val_lifted * usize_to_f64::<false>(j);
+                    if scaled_lifted < p_max_lifted * (1.0 - 4.0 * f64::EPSILON) {
+                        break;
+                    }
+                    if scaled_lifted > p_max_lifted * (1.0 + 4.0 * f64::EPSILON) {
+                        suffix_max = p_max;
+                        suffix_dirty = false;
+                        suffix_start -= 1;
+                        continue;
+                    }
+                }
+                if round_mul_usize(val, j, TieBreak::ToEven) <= p_max {
+                    break;
+                }
+                suffix_max = p_max;
+                suffix_dirty = false;
+                suffix_start -= 1;
+                continue;
+            }
+            if !LARGE {
+                let scaled_lifted = val_lifted * usize_to_f64::<false>(j);
+                if scaled_lifted > p_max_lifted * (1.0 + 4.0 * f64::EPSILON) {
+                    suffix_start -= 1;
+                    suffix_dirty = true;
+                    continue;
+                }
+                let lhs = val_lifted * usize_to_f64::<false>(denom);
+                if lhs > y_opt_lifted * (1.0 + 4.0 * f64::EPSILON) {
+                    suffix_start -= 1;
+                    suffix_dirty = true;
+                    continue;
+                }
+                if scaled_lifted < p_max_lifted * (1.0 - 4.0 * f64::EPSILON)
+                    && lhs < y_opt_lifted * (1.0 - 4.0 * f64::EPSILON)
+                {
+                    break;
+                }
+            }
+            let cap = cap_at(idx);
+            if round_mul_usize(val, j, TieBreak::ToEven) <= cap {
+                break;
+            }
+            suffix_max = cap;
+            suffix_dirty = false;
+            suffix_start -= 1;
+        }
+        if suffix_dirty {
+            suffix_max = cap_at(suffix_start);
+            suffix_dirty = false;
+        }
+        let scaled = round_mul_usize(val, suffix_start, TieBreak::ToEven);
         let adjusted = max_non_nan(scaled, suffix_max);
         **slot = T::from_f64(clamp_one(adjusted));
     }
