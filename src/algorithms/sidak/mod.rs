@@ -12,10 +12,16 @@ use self::exp_table::sidak_exp_table;
 use self::pow::{sidak_direct_loop, sidak_pow_complement, sidak_taylor_small};
 
 pub(crate) fn sidak<T: Float>(p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
-    apply_unsorted_slice(p, explicit_n, |p, n, _| {
+    apply_unsorted_slice(p, explicit_n, |p, n, n_non_nan| {
         let saturate_p = saturate_threshold::<T::Round>(n);
-        for x in p.iter_mut() {
-            sidak_scale_element(x, n, saturate_p);
+        if n_non_nan == p.len() {
+            for x in p.iter_mut() {
+                sidak_scale_non_nan(x, n, saturate_p);
+            }
+        } else {
+            for x in p.iter_mut() {
+                sidak_scale_maybe_nan(x, n, saturate_p);
+            }
         }
     })
 }
@@ -28,7 +34,7 @@ where
     apply_unsorted_iter(iter, explicit_n, |slots, n| {
         let saturate_p = saturate_threshold::<T::Round>(n);
         for slot in slots {
-            sidak_scale_element(*slot, n, saturate_p);
+            sidak_scale_non_nan(*slot, n, saturate_p);
         }
     })
 }
@@ -50,12 +56,25 @@ fn saturate_threshold<R: RoundTarget>(n: usize) -> f64 {
 }
 
 #[inline]
-fn sidak_scale_element<T: Float>(p: &mut T, n: usize, saturate_p: f64) {
+fn sidak_scale_non_nan<T: Float>(p: &mut T, n: usize, saturate_p: f64) {
     let value: f64 = (*p).into();
     if value > saturate_p {
         *p = T::ONE;
     } else if value > 0.0 {
         *p = T::from_f64(sidak_scale::<T::Round>(value, n));
+    }
+}
+
+#[inline]
+fn sidak_scale_maybe_nan<T: Float>(p: &mut T, n: usize, saturate_p: f64) {
+    let raw = *p;
+    let value: f64 = raw.into();
+    if value <= saturate_p {
+        if value > 0.0 {
+            *p = T::from_f64(sidak_scale::<T::Round>(value, n));
+        }
+    } else {
+        *p = if raw.is_nan() { raw } else { T::ONE };
     }
 }
 

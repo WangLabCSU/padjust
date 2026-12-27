@@ -814,50 +814,102 @@ pub(crate) fn resolve_n(explicit_n: Option<usize>, n_non_nan: usize) -> Result<u
 }
 
 pub(crate) fn validate_slice<T: Float>(p: &[T]) -> Result<usize, Error> {
-    let mut all_valid = true;
-    for &value in p {
-        all_valid &= value >= T::ZERO;
-        all_valid &= value <= T::ONE;
+    // Scan in L1-sized blocks with the 2-compare `all_valid` fast path so 0%-NaN
+    // slices incur no counting overhead, and switch immediately to the single-pass
+    // branchless counter on the first block containing a `NaN` or invalid value.
+    const BLOCK: usize = 2048;
+    let mut offset = 0_usize;
+    while offset < p.len() {
+        let end = (offset + BLOCK).min(p.len());
+        let mut all_valid = true;
+        for &value in &p[offset..end] {
+            all_valid &= value >= T::ZERO;
+            all_valid &= value <= T::ONE;
+        }
+        if !all_valid {
+            return validate_slice_slow(&p[offset..], offset).map(|tail| offset + tail);
+        }
+        offset = end;
     }
-    if all_valid {
-        return Ok(p.len());
-    }
-    validate_slice_slow(p)
+    Ok(p.len())
 }
 
 #[cold]
 #[inline(never)]
-fn validate_slice_slow<T: Float>(p: &[T]) -> Result<usize, Error> {
+fn validate_slice_slow<T: Float>(p: &[T], base_index: usize) -> Result<usize, Error> {
     let mut n_non_nan = 0_usize;
-    for (index, &value) in p.iter().enumerate() {
-        if (T::ZERO..=T::ONE).contains(&value) {
-            n_non_nan += 1;
-        } else if !value.is_nan() {
-            return Err(Error::InvalidPValue {
-                index,
-                value: value.into(),
-            });
+    let mut has_invalid = false;
+    // Match the SIMD accumulator width to the float lane width (`u32` for `f32`,
+    // `usize` for `f64`) to avoid per-element widening or packing across ISAs.
+    // Ordered comparisons return `false` for `NaN`, so for `ge = v >= 0.0` and
+    // `le = v <= 1.0`: `[0, 1]` -> `(true, true)`, `NaN` -> `(false, false)`,
+    // and out-of-range (including `±inf`) -> `ge ^ le == true`.
+    if core::mem::size_of::<T>() == core::mem::size_of::<u32>() {
+        for chunk in p.chunks(1 << 20) {
+            let mut chunk_non_nan = 0_u32;
+            for &value in chunk {
+                let ge = value >= T::ZERO;
+                let le = value <= T::ONE;
+                has_invalid |= ge ^ le;
+                chunk_non_nan += u32::from(ge && le);
+            }
+            n_non_nan += chunk_non_nan as usize;
         }
+    } else {
+        for &value in p {
+            let ge = value >= T::ZERO;
+            let le = value <= T::ONE;
+            has_invalid |= ge ^ le;
+            n_non_nan += usize::from(ge && le);
+        }
+    }
+    if has_invalid {
+        return Err(first_invalid_p_value(p, base_index));
     }
     Ok(n_non_nan)
 }
 
+#[cold]
+#[inline(never)]
+fn first_invalid_p_value<T: Float>(p: &[T], base_index: usize) -> Error {
+    for (offset, &value) in p.iter().enumerate() {
+        if value < T::ZERO || value > T::ONE {
+            return Error::InvalidPValue {
+                index: base_index + offset,
+                value: value.into(),
+            };
+        }
+    }
+    unreachable!("called only when slice contains an out-of-range p-value")
+}
+
 /// Validates every element in `p`, returning `(n_non_nan, is_sorted_without_nans)`.
 fn validate_slice_with_order<T: Float>(p: &[T]) -> Result<(usize, bool), Error> {
+    const BLOCK: usize = 2048;
     let Some((&first, rest)) = p.split_first() else {
         return Ok((0, true));
     };
-    let mut all_valid = first >= T::ZERO && first <= T::ONE;
+    if !(first >= T::ZERO && first <= T::ONE) {
+        return validate_slice_slow(p, 0).map(|n| (n, false));
+    }
     let mut is_sorted = true;
-    for (&prev, &curr) in p[..rest.len()].iter().zip(rest) {
-        all_valid &= curr >= T::ZERO;
-        all_valid &= curr <= T::ONE;
-        is_sorted &= prev <= curr;
+    let mut offset = 0_usize;
+    while offset < rest.len() {
+        let end = (offset + BLOCK).min(rest.len());
+        let mut all_valid = true;
+        for (&prev, &curr) in p[offset..end].iter().zip(&rest[offset..end]) {
+            all_valid &= curr >= T::ZERO;
+            all_valid &= curr <= T::ONE;
+            is_sorted &= prev <= curr;
+        }
+        if !all_valid {
+            let valid_prefix = offset + 1;
+            return validate_slice_slow(&p[valid_prefix..], valid_prefix)
+                .map(|tail| (valid_prefix + tail, false));
+        }
+        offset = end;
     }
-    if all_valid {
-        return Ok((p.len(), is_sorted));
-    }
-    Ok((validate_slice_slow(p)?, false))
+    Ok((p.len(), is_sorted))
 }
 
 pub(crate) fn validate_iter<T: Float, I: Iterator<Item = T>>(iter: I) -> Result<usize, Error> {

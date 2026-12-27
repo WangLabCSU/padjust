@@ -34,9 +34,9 @@ pub(crate) fn bonferroni<T: Float>(p: &mut [T], explicit_n: Option<usize>) -> Re
             }
         } else {
             for x in p {
-                if !x.is_nan() {
-                    *x = T::from_f64(clamp_one((*x).into() * count));
-                }
+                let raw = *x;
+                let adj = T::from_f64(clamp_one(raw.into() * count));
+                *x = if raw.is_nan() { raw } else { adj };
             }
         }
     })
