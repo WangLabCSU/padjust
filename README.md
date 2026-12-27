@@ -11,20 +11,20 @@ fast path.
 
 ## Methods
 
-| Variant                      | Controls | Time complexity |
-| ---------------------------- | -------- | --------------- |
-| `Method::Bonferroni`         | FWER     | $O(n)$          |
-| `Method::Sidak`              | FWER     | $O(n \log n)$   |
-| `Method::Holm`               | FWER     | $O(n \log n)$   |
-| `Method::HolmSidak`          | FWER     | $O(n \log n)$   |
-| `Method::Hochberg`           | FWER     | $O(n \log n)$   |
-| `Method::Hommel`             | FWER     | $O(n \log n)$   |
-| `Method::BenjaminiHochberg`  | FDR      | $O(n \log n)$   |
-| `Method::BenjaminiYekutieli` | FDR      | $O(n \log n)$   |
-| `Method::QValue(Pi0)`        | FDR      | $O(n \log n)$   |
-| `Method::TwoStageBH`         | FDR      | $O(n \log n)$   |
-| `Method::TwoStageBKY`        | FDR      | $O(n \log n)$   |
-| `Method::None`               | —        | $O(n)$          |
+| Variant                      | Controls | Time complexity              |
+| ---------------------------- | -------- | ---------------------------- |
+| `Method::Bonferroni`         | FWER     | $O(n)$                       |
+| `Method::Sidak`              | FWER     | $O(n)$ (worst $O(n \log n)$) |
+| `Method::Holm`               | FWER     | $O(n)$ (worst $O(n \log n)$) |
+| `Method::HolmSidak`          | FWER     | $O(n)$ (worst $O(n \log n)$) |
+| `Method::Hochberg`           | FWER     | $O(n)$ (worst $O(n \log n)$) |
+| `Method::Hommel`             | FWER     | $O(n)$ (worst $O(n \log n)$) |
+| `Method::BenjaminiHochberg`  | FDR      | $O(n)$ (worst $O(n \log n)$) |
+| `Method::BenjaminiYekutieli` | FDR      | $O(n)$ (worst $O(n \log n)$) |
+| `Method::QValue(Pi0)`        | FDR      | $O(n)$ (worst $O(n \log n)$) |
+| `Method::TwoStageBH`         | FDR      | $O(n)$ (worst $O(n \log n)$) |
+| `Method::TwoStageBKY`        | FDR      | $O(n)$ (worst $O(n \log n)$) |
+| `Method::None`               | —        | $O(n)$                       |
 
 Every method guarantees **correctly rounded IEEE 754 output** (round-to-nearest-even,
 ≤ 0.5 ULP) over all finite inputs in `[0.0, 1.0]` (both normal and subnormal,
@@ -38,6 +38,11 @@ use padjust::Method;
 // Adjust in place with `n` defaulting to the number of non-NaN values
 let mut p = [0.001_f64, 0.01, 0.04, 0.2];
 Method::BH.adjust(&mut p).unwrap();
+
+// Keep the original values and produce a new adjusted `Vec`
+let raw = [0.001_f64, 0.01, 0.04, 0.2];
+let mut adjusted = raw.to_vec();
+Method::BH.adjust(&mut adjusted).unwrap();
 
 // Also works with `f32`
 let mut p32 = [0.01_f32, 0.04];

@@ -141,6 +141,29 @@ fn apply_sorted_slice_large<T: Float>(
     }
 }
 
+pub(crate) fn apply_sorted_iter<'a, T, I>(
+    iter: I,
+    explicit_n: Option<usize>,
+    f: impl FnOnce(&mut [f64], usize),
+) -> Result<(), Error>
+where
+    T: Float + 'a,
+    I: Iterator<Item = &'a mut T>,
+{
+    apply_unsorted_iter(iter, explicit_n, |slots, n| {
+        let m = slots.len();
+        if m <= SMALL_SORT_THRESHOLD && u32::try_from(m).is_ok() {
+            apply_sorted_iter_stack::<T, SMALL_SORT_THRESHOLD>(slots, n, f);
+        } else if m <= RADIX_THRESHOLD && u32::try_from(m).is_ok() {
+            apply_sorted_iter_medium(slots, n, f);
+        } else if u32::try_from(m).is_ok() {
+            apply_sorted_iter_radix(slots, n, f);
+        } else {
+            apply_sorted_iter_huge(slots, n, f);
+        }
+    })
+}
+
 /// Fixed-capacity open-addressed hash table mapping up to `FEW_UNIQUE_MAX`
 /// distinct `f64` bit patterns to compact `0..FEW_UNIQUE_MAX` slot IDs.
 struct FewUniqueTable {
@@ -595,29 +618,6 @@ fn sort_top30_run(order_run: &mut [u64], vals_run: &mut [f64]) {
             *e_dst = e;
         }
     }
-}
-
-pub(crate) fn apply_sorted_iter<'a, T, I>(
-    iter: I,
-    explicit_n: Option<usize>,
-    f: impl FnOnce(&mut [f64], usize),
-) -> Result<(), Error>
-where
-    T: Float + 'a,
-    I: Iterator<Item = &'a mut T>,
-{
-    apply_unsorted_iter(iter, explicit_n, |slots, n| {
-        let m = slots.len();
-        if m <= SMALL_SORT_THRESHOLD && u32::try_from(m).is_ok() {
-            apply_sorted_iter_stack::<T, SMALL_SORT_THRESHOLD>(slots, n, f);
-        } else if m <= RADIX_THRESHOLD && u32::try_from(m).is_ok() {
-            apply_sorted_iter_medium(slots, n, f);
-        } else if u32::try_from(m).is_ok() {
-            apply_sorted_iter_radix(slots, n, f);
-        } else {
-            apply_sorted_iter_huge(slots, n, f);
-        }
-    })
 }
 
 #[inline(never)]

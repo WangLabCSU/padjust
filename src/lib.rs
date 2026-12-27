@@ -27,20 +27,23 @@
 //!
 //! Methods shared with R's `stats::p.adjust` agree up to floating-point rounding.
 //!
-//! - [`Method::Bonferroni`] — Bonferroni FWER correction
-//! - [`Method::Holm`] — Holm–Bonferroni step-down FWER correction
-//! - [`Method::Hochberg`] — Hochberg step-up FWER correction
-//! - [`Method::Hommel`] — Hommel closed-testing FWER correction
+//! - [`Method::Bonferroni`] — Bonferroni FWER correction (Dunn, 1961)
+//! - [`Method::Sidak`] — Šidák FWER correction (Šidák, 1967)
+//! - [`Method::Holm`] — Holm–Bonferroni step-down FWER correction (Holm, 1979)
+//! - [`Method::HolmSidak`] — Holm–Šidák step-down FWER correction (Holm, 1979;
+//!   Šidák, 1967)
+//! - [`Method::Hochberg`] — Hochberg step-up FWER correction (Hochberg, 1988)
+//! - [`Method::Hommel`] — Hommel closed-testing FWER correction (Hommel, 1988;
+//!   Meijer, Krebs, & Goeman, 2019)
 //! - [`Method::BenjaminiHochberg`] ([`Method::BH`] / [`Method::FDR`]) —
-//!   Benjamini–Hochberg FDR correction
+//!   Benjamini–Hochberg FDR correction (Benjamini & Hochberg, 1995)
 //! - [`Method::BenjaminiYekutieli`] ([`Method::BY`]) — Benjamini–Yekutieli FDR
-//!   correction under arbitrary dependence
+//!   correction under arbitrary dependence (Benjamini & Yekutieli, 2001)
 //! - [`Method::QValue`] — Storey's q-value adaptive FDR correction with
-//!   configurable [`Pi0`] estimation
+//!   configurable [`Pi0`] estimation (Storey, 2002; Storey & Tibshirani, 2003;
+//!   Storey, Taylor, & Siegmund, 2004)
 //! - [`Method::TwoStageBH`] / [`Method::TwoStageBKY`] — two-stage adaptive FDR
-//!   procedures
-//! - [`Method::Sidak`] — Šidák FWER correction
-//! - [`Method::HolmSidak`] — Holm–Šidák step-down FWER correction
+//!   procedures (Benjamini, Krieger, & Yekutieli, 2006)
 //! - [`Method::None`] — pass-through (no adjustment)
 //!
 //! # Examples
@@ -69,6 +72,57 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # References
+//!
+//! - **[`Method::Bonferroni`]**: Dunn, O. J. (1961). Multiple comparisons
+//!   among means. *Journal of the American Statistical Association*, 56(293),
+//!   52–64. <https://doi.org/10.1080/01621459.1961.10482090>
+//! - **[`Method::Sidak`]**: Šidák, Z. (1967). Rectangular confidence regions
+//!   for the means of multivariate normal distributions. *Journal of the
+//!   American Statistical Association*, 62(318), 626–633.
+//!   <https://doi.org/10.1080/01621459.1967.10482935>
+//! - **[`Method::Holm`] / [`Method::HolmSidak`]**: Holm, S. (1979). A simple
+//!   sequentially rejective multiple test procedure. *Scandinavian Journal of
+//!   Statistics*, 6(2), 65–70. <https://doi.org/10.2307/4615733>
+//! - **[`Method::Hochberg`]**: Hochberg, Y. (1988). A sharper Bonferroni
+//!   procedure for multiple tests of significance. *Biometrika*, 75(4),
+//!   800–802. <https://doi.org/10.1093/biomet/75.4.800>
+//! - **[`Method::Hommel`]**:
+//!   - Hommel, G. (1988). A stagewise rejective multiple test procedure based
+//!     on a modified Bonferroni test. *Biometrika*, 75(2), 383–386.
+//!     <https://doi.org/10.1093/biomet/75.2.383>
+//!   - Meijer, R. J., Krebs, T. J. P., & Goeman, J. J. (2019). Hommel's
+//!     procedure in linear time. *Biometrical Journal*, 61(1), 73–82.
+//!     <https://doi.org/10.1002/bimj.201700316>
+//! - **[`Method::BenjaminiHochberg`] (`BH` / `FDR`)**: Benjamini, Y., &
+//!   Hochberg, Y. (1995). Controlling the false discovery rate: a practical
+//!   and powerful approach to multiple testing. *Journal of the Royal
+//!   Statistical Society: Series B (Methodological)*, 57(1), 289–300.
+//!   <https://doi.org/10.1111/j.2517-6161.1995.tb02031.x>
+//! - **[`Method::BenjaminiYekutieli`] (`BY`)**: Benjamini, Y., & Yekutieli, D.
+//!   (2001). The control of the false discovery rate in multiple testing under
+//!   dependency. *The Annals of Statistics*, 29(4), 1165–1188.
+//!   <https://doi.org/10.1214/aos/1013699998>
+//! - **[`Method::QValue`]**:
+//!   - Storey, J. D. (2002). A direct approach to false discovery rates.
+//!     *Journal of the Royal Statistical Society: Series B (Statistical
+//!     Methodology)*, 64(3), 479–498.
+//!     <https://doi.org/10.1111/1467-9868.00346> ([`Pi0::lambda`])
+//!   - Storey, J. D., & Tibshirani, R. (2003). Statistical significance for
+//!     genomewide studies. *Proceedings of the National Academy of Sciences*,
+//!     100(16), 9440–9445. <https://doi.org/10.1073/pnas.1530509100>
+//!     ([`Pi0::smoother`])
+//!   - Storey, J. D., Taylor, J. E., & Siegmund, D. (2004). Strong control,
+//!     conservative point estimation and simultaneous conservative consistency
+//!     of false discovery rates: a unified approach. *Journal of the Royal
+//!     Statistical Society: Series B (Statistical Methodology)*, 66(1),
+//!     187–205. <https://doi.org/10.1111/j.1467-9868.2004.00439.x>
+//!     ([`Pi0::bootstrap`])
+//! - **[`Method::TwoStageBH`] / [`Method::TwoStageBKY`]**: Benjamini, Y.,
+//!   Krieger, A. M., & Yekutieli, D. (2006). Adaptive linear step-up
+//!   procedures that control the false discovery rate. *Biometrika*, 93(3),
+//!   491–507. <https://doi.org/10.1093/biomet/93.3.491>
 
 #![no_std]
 #![warn(missing_docs)]
@@ -98,47 +152,55 @@ pub use crate::float::Float;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Method {
-    /// Holm–Bonferroni step-down method (Holm, 1979) controlling the FWER.
+    /// Holm–Bonferroni step-down method ([Holm, 1979](https://doi.org/10.2307/4615733))
+    /// controlling the FWER under arbitrary dependence.
     Holm,
-    /// Hochberg step-up method (Hochberg, 1988) controlling the FWER under
-    /// independence or non-negative dependence.
+    /// Hochberg step-up method ([Hochberg, 1988](https://doi.org/10.1093/biomet/75.4.800))
+    /// controlling the FWER under independence or non-negative dependence.
     Hochberg,
-    /// Hommel closed-testing method (Hommel, 1988) controlling the FWER under
-    /// independence or non-negative dependence.
+    /// Hommel closed-testing method ([Hommel, 1988](https://doi.org/10.1093/biomet/75.2.383);
+    /// linear-time hull algorithm by [Meijer, Krebs, & Goeman, 2019](https://doi.org/10.1002/bimj.201700316))
+    /// controlling the FWER under independence or non-negative dependence.
     Hommel,
-    /// Bonferroni correction multiplying each p-value by `n`, controlling the
-    /// FWER under arbitrary dependence.
+    /// Bonferroni correction ([Dunn, 1961](https://doi.org/10.1080/01621459.1961.10482090))
+    /// multiplying each p-value by `n`, controlling the FWER under arbitrary dependence.
     Bonferroni,
-    /// Benjamini–Hochberg step-up procedure (1995) controlling the FDR under
-    /// independence or positive regression dependence on the subset of true
-    /// null hypotheses (PRDS). See [Benjamini & Yekutieli (2001), Theorem 1.2](https://doi.org/10.1214/aos/1013699998).
+    /// Benjamini–Hochberg step-up procedure ([Benjamini & Hochberg, 1995](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x))
+    /// controlling the FDR under independence or positive regression dependence
+    /// on the subset of true null hypotheses (PRDS; see
+    /// [Benjamini & Yekutieli, 2001, Theorem 1.2](https://doi.org/10.1214/aos/1013699998)).
     /// Also aliased as [`Method::BH`] and [`Method::FDR`].
     BenjaminiHochberg,
-    /// Benjamini–Yekutieli step-up procedure (2001) controlling the FDR under
-    /// arbitrary dependence. Also aliased as [`Method::BY`].
+    /// Benjamini–Yekutieli step-up procedure ([Benjamini & Yekutieli, 2001](https://doi.org/10.1214/aos/1013699998))
+    /// controlling the FDR under arbitrary dependence. Also aliased as [`Method::BY`].
     BenjaminiYekutieli,
-    /// Storey's q-value adaptive FDR procedure (Storey, 2002; Storey &
-    /// Tibshirani, 2003) using the given [`Pi0`] estimator.
+    /// Storey's q-value adaptive FDR procedure
+    /// ([Storey, 2002](https://doi.org/10.1111/1467-9868.00346);
+    /// [Storey & Tibshirani, 2003](https://doi.org/10.1073/pnas.1530509100);
+    /// [Storey, Taylor, & Siegmund, 2004](https://doi.org/10.1111/j.1467-9868.2004.00439.x))
+    /// using the given [`Pi0`] estimator.
     QValue(Pi0),
-    /// Two-stage adaptive Benjamini–Hochberg FDR procedure.
+    /// Two-stage adaptive Benjamini–Hochberg FDR procedure
+    /// ([Benjamini, Krieger, & Yekutieli, 2006](https://doi.org/10.1093/biomet/93.3.491)).
     ///
     /// If BH rejects some but not all of the `n` hypotheses at level `alpha`,
     /// it runs again at `alpha * n / (n - rejected)`, where `rejected` is the
     /// first pass's rejection count. Each adjusted p-value is the smallest
     /// `alpha` at which the procedure rejects that hypothesis.
     TwoStageBH,
-    /// Two-stage sharpened FDR procedure (Benjamini, Krieger, & Yekutieli,
-    /// 2006, Definition 6).
+    /// Two-stage sharpened FDR procedure
+    /// ([Benjamini, Krieger, & Yekutieli, 2006, Definition 6](https://doi.org/10.1093/biomet/93.3.491)).
     ///
     /// Runs [`Method::TwoStageBH`] at `alpha / (1 + alpha)` and returns the
     /// smallest rejecting `alpha` for each hypothesis, capped at 1. A value
     /// of 1 can mean rejection at `alpha = 1` or no rejection at any level.
     TwoStageBKY,
-    /// Šidák correction (`1 - (1 - p)^n`, Šidák, 1967) controlling the FWER
-    /// under independence or non-negative dependence.
+    /// Šidák correction (`1 - (1 - p)^n`, [Šidák, 1967](https://doi.org/10.1080/01621459.1967.10482935))
+    /// controlling the FWER under independence or non-negative dependence.
     Sidak,
-    /// Holm–Šidák step-down method controlling the FWER under independence or
-    /// non-negative dependence.
+    /// Holm–Šidák step-down method ([Holm, 1979](https://doi.org/10.2307/4615733);
+    /// [Šidák, 1967](https://doi.org/10.1080/01621459.1967.10482935))
+    /// controlling the FWER under independence or non-negative dependence.
     HolmSidak,
     /// Pass-through; leaves the input p-values unchanged.
     None,

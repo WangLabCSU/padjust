@@ -84,7 +84,7 @@ enum Pi0Kind {
 impl Pi0 {
     /// Choose the estimate with the lowest mean squared error (MSE) over
     /// `lambda = 0.05, 0.10, ..., 0.95`. The bootstrap formula computes this
-    /// error without resampling (Storey, Taylor, & Siegmund, 2004).
+    /// error without resampling ([Storey, Taylor, & Siegmund, 2004](https://doi.org/10.1111/j.1467-9868.2004.00439.x)).
     /// See [`qvalue::pi0est`](https://bioconductor.org/packages/release/bioc/manuals/qvalue/man/qvalue.pdf#page=8)
     /// with `pi0.method = "bootstrap"`.
     ///
@@ -97,8 +97,9 @@ impl Pi0 {
     }
 
     /// Natural cubic smoothing spline with three degrees of freedom (`df = 3`) over
-    /// `lambda = 0.05, 0.10, ..., 0.95` evaluated at `0.95` (Storey &
-    /// Tibshirani, 2003; matches Bioconductor `qvalue` `pi0.method = "smoother"`).
+    /// `lambda = 0.05, 0.10, ..., 0.95` evaluated at `0.95`
+    /// ([Storey & Tibshirani, 2003](https://doi.org/10.1073/pnas.1530509100);
+    /// matches Bioconductor `qvalue` `pi0.method = "smoother"`).
     ///
     /// If no p-value reaches `0.95`, the adjustment falls back to [`Method::BH`](crate::Method::BH).
     /// Implicit p-values of `1.0` count toward this threshold.
@@ -109,8 +110,9 @@ impl Pi0 {
     }
 
     /// Creates a fixed-threshold estimator with `lambda` in `[0.0, 1.0)`
-    /// (Storey, 2002). Divide the fraction of p-values at or above `lambda`
-    /// by `1 - lambda` and cap the result at 1.
+    /// ([Storey, 2002](https://doi.org/10.1111/1467-9868.00346)). Divide the
+    /// fraction of p-values at or above `lambda` by `1 - lambda` and cap the
+    /// result at 1.
     ///
     /// # Errors
     ///
