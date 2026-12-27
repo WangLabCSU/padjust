@@ -24,6 +24,11 @@ const CAN_ALIAS_U64_F64: bool = core::mem::size_of::<u64>() == core::mem::size_o
 /// `> 32`-element inverted `f64` top-30-bit collision run).
 const RADIX_THRESHOLD: usize = 512;
 
+/// Element count per block in the `all_valid` slice validation fast path
+/// (`16 KiB` for `f64`, `8 KiB` for `f32`): stays inside L1d across CPUs while
+/// avoiding LLVM full-unroll register spills.
+const SCAN_BLOCK_LEN: usize = 2048;
+
 #[inline]
 pub(crate) fn apply_unsorted_slice<T: Float>(
     p: &mut [T],
@@ -393,35 +398,54 @@ fn apply_sorted_slice_radix<T: Float>(
     n: usize,
     f: impl FnOnce(&mut [f64], usize),
 ) {
-    let mut buf_a = Vec::<u64>::with_capacity(m);
+    // At moderate NaN ratios (`~6.25%..=75%`), branch mispredictions on
+    // `if !v.is_nan()` dominate, so accumulate histograms and compact entries
+    // branchlessly into `m + 1` slots (the extra slot absorbs trailing `NaN`s).
+    // At extreme ratios (`< 6.25%` or `> 75%` NaN), the branch is highly
+    // predictable and avoids redundant `NaN`-bucket store-forwarding chains.
+    let nan_count = p.len() - m;
+    let use_branchless = nan_count > 0 && nan_count >= (p.len() >> 4) && m >= (p.len() >> 2);
+    let mut buf_a = Vec::<u64>::with_capacity(if use_branchless { m + 1 } else { m });
     let mut h0 = [0_u32; 1024];
     let mut h1 = [0_u32; 1024];
     let mut h2 = [0_u32; 1024];
 
-    {
+    if m == p.len() {
         let a_uninit = &mut buf_a.spare_capacity_mut()[..m];
-        if m == p.len() {
-            for (i, (dst, &v)) in a_uninit.iter_mut().zip(p.iter()).enumerate() {
+        for (i, (dst, &v)) in a_uninit.iter_mut().zip(p.iter()).enumerate() {
+            let top = v.top30_key();
+            h0[(top & 1023) as usize] += 1;
+            h1[((top >> 10) & 1023) as usize] += 1;
+            h2[((top >> 20) & 1023) as usize] += 1;
+            dst.write((u64::from(top) << 32) | (i as u64));
+        }
+    } else if use_branchless {
+        let a_uninit = &mut buf_a.spare_capacity_mut()[..=m];
+        let mut out_idx = 0_usize;
+        for (i, &v) in p.iter().enumerate() {
+            let inc = u32::from(!v.is_nan());
+            let top = v.top30_key();
+            h0[(top & 1023) as usize] += inc;
+            h1[((top >> 10) & 1023) as usize] += inc;
+            h2[((top >> 20) & 1023) as usize] += inc;
+            a_uninit[out_idx].write((u64::from(top) << 32) | (i as u64));
+            out_idx += inc as usize;
+        }
+        debug_assert_eq!(out_idx, m);
+    } else {
+        let a_uninit = &mut buf_a.spare_capacity_mut()[..m];
+        let mut out_idx = 0_usize;
+        for (i, &v) in p.iter().enumerate() {
+            if !v.is_nan() {
                 let top = v.top30_key();
                 h0[(top & 1023) as usize] += 1;
                 h1[((top >> 10) & 1023) as usize] += 1;
                 h2[((top >> 20) & 1023) as usize] += 1;
-                dst.write((u64::from(top) << 32) | (i as u64));
+                a_uninit[out_idx].write((u64::from(top) << 32) | (i as u64));
+                out_idx += 1;
             }
-        } else {
-            let mut out_idx = 0_usize;
-            for (i, &v) in p.iter().enumerate() {
-                if !v.is_nan() {
-                    let top = v.top30_key();
-                    h0[(top & 1023) as usize] += 1;
-                    h1[((top >> 10) & 1023) as usize] += 1;
-                    h2[((top >> 20) & 1023) as usize] += 1;
-                    a_uninit[out_idx].write((u64::from(top) << 32) | (i as u64));
-                    out_idx += 1;
-                }
-            }
-            debug_assert_eq!(out_idx, m);
         }
+        debug_assert_eq!(out_idx, m);
     }
     // SAFETY: All `m` entries of `buf_a` were initialized above, and `m <= buf_a.capacity()`.
     unsafe { buf_a.set_len(m) };
@@ -817,10 +841,9 @@ pub(crate) fn validate_slice<T: Float>(p: &[T]) -> Result<usize, Error> {
     // Scan in L1-sized blocks with the 2-compare `all_valid` fast path so 0%-NaN
     // slices incur no counting overhead, and switch immediately to the single-pass
     // branchless counter on the first block containing a `NaN` or invalid value.
-    const BLOCK: usize = 2048;
     let mut offset = 0_usize;
     while offset < p.len() {
-        let end = (offset + BLOCK).min(p.len());
+        let end = (offset + SCAN_BLOCK_LEN).min(p.len());
         let mut all_valid = true;
         for &value in &p[offset..end] {
             all_valid &= value >= T::ZERO;
@@ -885,7 +908,6 @@ fn first_invalid_p_value<T: Float>(p: &[T], base_index: usize) -> Error {
 
 /// Validates every element in `p`, returning `(n_non_nan, is_sorted_without_nans)`.
 fn validate_slice_with_order<T: Float>(p: &[T]) -> Result<(usize, bool), Error> {
-    const BLOCK: usize = 2048;
     let Some((&first, rest)) = p.split_first() else {
         return Ok((0, true));
     };
@@ -895,7 +917,7 @@ fn validate_slice_with_order<T: Float>(p: &[T]) -> Result<(usize, bool), Error> 
     let mut is_sorted = true;
     let mut offset = 0_usize;
     while offset < rest.len() {
-        let end = (offset + BLOCK).min(rest.len());
+        let end = (offset + SCAN_BLOCK_LEN).min(rest.len());
         let mut all_valid = true;
         for (&prev, &curr) in p[offset..end].iter().zip(&rest[offset..end]) {
             all_valid &= curr >= T::ZERO;
@@ -915,14 +937,17 @@ fn validate_slice_with_order<T: Float>(p: &[T]) -> Result<(usize, bool), Error> 
 pub(crate) fn validate_iter<T: Float, I: Iterator<Item = T>>(iter: I) -> Result<usize, Error> {
     let mut n_non_nan = 0_usize;
     for (index, value) in iter.enumerate() {
-        if (T::ZERO..=T::ONE).contains(&value) {
-            n_non_nan += 1;
-        } else if !value.is_nan() {
+        let ge = value >= T::ZERO;
+        let le = value <= T::ONE;
+        // Ordered comparisons return `false` for `NaN`, so `ge ^ le` flags only
+        // out-of-range values while `ge && le` counts valid non-`NaN`s branchlessly.
+        if ge ^ le {
             return Err(Error::InvalidPValue {
                 index,
                 value: value.into(),
             });
         }
+        n_non_nan += usize::from(ge && le);
     }
     Ok(n_non_nan)
 }
@@ -951,19 +976,23 @@ where
             return Ok(slots);
         };
         let value = *slot;
-        if (T::ZERO..=T::ONE).contains(&value) {
-            // SAFETY: `len < cap <= slots.capacity()`, so `ptr.add(len)` is
-            // in-bounds and properly aligned for `&mut T`. `&mut T` has no drop
-            // glue, so returning early on error or panic before `set_len`
-            // cannot leak resources.
-            unsafe { ptr.add(len).write(slot) };
-            len += 1;
-        } else if !value.is_nan() {
+        let ge = value >= T::ZERO;
+        let le = value <= T::ONE;
+        if ge ^ le {
             return Err(Error::InvalidPValue {
                 index,
                 value: value.into(),
             });
         }
+        // Write unconditionally and advance `len` only for non-`NaN` values so
+        // random `NaN`s cause zero branch mispredictions; any `NaN` slot written
+        // at `len` is overwritten by the next non-`NaN` or left beyond `set_len`.
+        // SAFETY: `len < cap <= slots.capacity()`, so `ptr.add(len)` is
+        // in-bounds and properly aligned for `&mut T`. `&mut T` has no drop
+        // glue, so overwriting or leaving an uncounted slot beyond `len`
+        // cannot leak resources.
+        unsafe { ptr.add(len).write(slot) };
+        len += usize::from(ge && le);
         index += 1;
     }
     // SAFETY: Elements `0..len` were initialized above and `len <= cap <= slots.capacity()`.
@@ -972,13 +1001,16 @@ where
     // Grow on demand if the hint was too small or the reservation failed.
     for slot in iter {
         let value = *slot;
-        if (T::ZERO..=T::ONE).contains(&value) {
-            slots.push(slot);
-        } else if !value.is_nan() {
+        let ge = value >= T::ZERO;
+        let le = value <= T::ONE;
+        if ge ^ le {
             return Err(Error::InvalidPValue {
                 index,
                 value: value.into(),
             });
+        }
+        if ge && le {
+            slots.push(slot);
         }
         index += 1;
     }
@@ -1144,6 +1176,33 @@ mod tests {
         for pair in captured.windows(2) {
             assert!(pair[0].abs().to_bits() <= pair[1].abs().to_bits());
         }
+    }
+
+    #[test]
+    fn apply_sorted_slice_radix_branchless_handles_half_nans_and_trailing_nans() {
+        // 1200 elements with 50% NaNs (600 valid > RADIX_THRESHOLD) and trailing
+        // NaNs at the end of the slice so the branchless `m + 1` slot is exercised.
+        let mut slice_vals: Vec<f64> = (0..1200_usize)
+            .map(|i| {
+                if i >= 1190 || i % 2 == 1 {
+                    f64::NAN
+                } else {
+                    ((1200 - i) as f64) / 1200.0
+                }
+            })
+            .collect();
+        let mut iter_vals = slice_vals.clone();
+        let transform = |sorted: &mut [f64], n: usize| {
+            for (rank, slot) in sorted.iter_mut().enumerate() {
+                *slot = ((*slot) * (n as f64) / ((rank + 1) as f64)).min(1.0);
+            }
+        };
+        apply_sorted_slice(&mut slice_vals, None, transform).expect("valid slice");
+        apply_sorted_iter(iter_vals.iter_mut(), None, transform).expect("valid iter");
+        assert_eq!(
+            slice_vals.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            iter_vals.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

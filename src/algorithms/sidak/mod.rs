@@ -69,6 +69,10 @@ fn sidak_scale_non_nan<T: Float>(p: &mut T, n: usize, saturate_p: f64) {
 fn sidak_scale_maybe_nan<T: Float>(p: &mut T, n: usize, saturate_p: f64) {
     let raw = *p;
     let value: f64 = raw.into();
+    // Both saturated values (`value > saturate_p`, where `1 - (1 - p)^n` rounds
+    // to `1.0`) and `NaN`s fail `value <= saturate_p` and share the branchless
+    // `else` path, eliminating branch mispredictions between saturated values
+    // and `NaN`s while preserving `-0.0` and original `NaN` payloads.
     if value <= saturate_p {
         if value > 0.0 {
             *p = T::from_f64(sidak_scale::<T::Round>(value, n));

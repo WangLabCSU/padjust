@@ -33,6 +33,10 @@ pub(crate) fn bonferroni<T: Float>(p: &mut [T], explicit_n: Option<usize>) -> Re
                 *x = T::from_f64(clamp_one((*x).into() * count));
             }
         } else {
+            // Compute and blend branchlessly instead of `if !x.is_nan()` so the
+            // loop stays SIMD-vectorized without branch mispredictions on random
+            // `NaN`s, while preserving original `NaN` payloads (`clamp_one(NaN)`
+            // would otherwise produce `1.0`).
             for x in p {
                 let raw = *x;
                 let adj = T::from_f64(clamp_one(raw.into() * count));
