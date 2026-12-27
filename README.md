@@ -21,20 +21,20 @@ leaving `NaN` values untouched and excluded from the default `n`. On slices,
 
 ## Methods
 
-| Variant                      | Target   | Time complexity              |
-| ---------------------------- | -------- | ---------------------------- |
-| `Method::Bonferroni`         | FWER     | $O(n)$                       |
-| `Method::Sidak`              | FWER     | $O(n)$ (worst $O(n \log n)$) |
-| `Method::Holm`               | FWER     | $O(n)$ (worst $O(n \log n)$) |
-| `Method::HolmSidak`          | FWER     | $O(n)$ (worst $O(n \log n)$) |
-| `Method::Hochberg`           | FWER     | $O(n)$ (worst $O(n \log n)$) |
-| `Method::Hommel`             | FWER     | $O(n)$ (worst $O(n \log n)$) |
-| `Method::BenjaminiHochberg`  | FDR      | $O(n)$ (worst $O(n \log n)$) |
-| `Method::BenjaminiYekutieli` | FDR      | $O(n)$ (worst $O(n \log n)$) |
-| `Method::QValue(Pi0)`        | FDR      | $O(n)$ (worst $O(n \log n)$) |
-| `Method::TwoStageBH`         | FDR      | $O(n)$ (worst $O(n \log n)$) |
-| `Method::TwoStageBKY`        | FDR      | $O(n)$ (worst $O(n \log n)$) |
-| `Method::None`               | —        | $O(n)$                       |
+| Variant                      | Target   | Time complexity                   |
+| ---------------------------- | -------- | --------------------------------- |
+| `Method::Bonferroni`         | FWER     | *O*(*n*)                          |
+| `Method::Sidak`              | FWER     | *O*(*n*) (worst *O*(*n* log *n*)) |
+| `Method::Holm`               | FWER     | *O*(*n*) (worst *O*(*n* log *n*)) |
+| `Method::HolmSidak`          | FWER     | *O*(*n*) (worst *O*(*n* log *n*)) |
+| `Method::Hochberg`           | FWER     | *O*(*n*) (worst *O*(*n* log *n*)) |
+| `Method::Hommel`             | FWER     | *O*(*n*) (worst *O*(*n* log *n*)) |
+| `Method::BenjaminiHochberg`  | FDR      | *O*(*n*) (worst *O*(*n* log *n*)) |
+| `Method::BenjaminiYekutieli` | FDR      | *O*(*n*) (worst *O*(*n* log *n*)) |
+| `Method::QValue(Pi0)`        | FDR      | *O*(*n*) (worst *O*(*n* log *n*)) |
+| `Method::TwoStageBH`         | FDR      | *O*(*n*) (worst *O*(*n* log *n*)) |
+| `Method::TwoStageBKY`        | FDR      | *O*(*n*) (worst *O*(*n* log *n*)) |
+| `Method::None`               | —        | *O*(*n*)                          |
 
 ## Precision
 
