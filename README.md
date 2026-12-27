@@ -90,7 +90,7 @@ assert_eq!(subset, [0.1, 0.5]);
 let mut strided = [0.01_f64, 0.99, 0.04, 0.99];
 Method::Bonferroni.adjust_iter(strided.iter_mut().step_by(2)).unwrap();
 
-// Parse from R or full method names (case-insensitive)
+// Parse method names and aliases (case-insensitive)
 let method: Method = "fdr".parse().unwrap();
 assert_eq!(method, Method::BenjaminiHochberg);
 assert_eq!(method.to_string(), "BH");
