@@ -229,7 +229,7 @@
 //!   <https://doi.org/10.1080/01621459.1967.10482935>
 //! - **[`Method::Holm`] / [`Method::HolmSidak`]**: Holm, S. (1979). A simple
 //!   sequentially rejective multiple test procedure. *Scandinavian Journal of
-//!   Statistics*, 6(2), 65–70. <https://doi.org/10.2307/4615733>
+//!   Statistics*, 6(2), 65–70. <https://www.jstor.org/stable/4615733>
 //! - **[`Method::Hochberg`]**: Hochberg, Y. (1988). A sharper Bonferroni
 //!   procedure for multiple tests of significance. *Biometrika*, 75(4),
 //!   800–802. <https://doi.org/10.1093/biomet/75.4.800>
@@ -297,7 +297,7 @@ pub use crate::float::Float;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Method {
-    /// Holm–Bonferroni step-down method ([Holm, 1979](https://doi.org/10.2307/4615733))
+    /// Holm–Bonferroni step-down method ([Holm, 1979](https://www.jstor.org/stable/4615733))
     /// controlling the FWER under arbitrary dependence.
     Holm,
     /// Hochberg step-up method ([Hochberg, 1988](https://doi.org/10.1093/biomet/75.4.800))
@@ -343,7 +343,7 @@ pub enum Method {
     /// Šidák correction (`1 - (1 - p)^n`, [Šidák, 1967](https://doi.org/10.1080/01621459.1967.10482935))
     /// controlling the FWER under independence or non-negative dependence.
     Sidak,
-    /// Holm–Šidák step-down method ([Holm, 1979](https://doi.org/10.2307/4615733);
+    /// Holm–Šidák step-down method ([Holm, 1979](https://www.jstor.org/stable/4615733);
     /// [Šidák, 1967](https://doi.org/10.1080/01621459.1967.10482935))
     /// controlling the FWER under independence or non-negative dependence.
     HolmSidak,

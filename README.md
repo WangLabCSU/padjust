@@ -5,18 +5,19 @@
 [<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-padjust-66c2a5?style=for-the-badge&labelColor=555555&logo=docs.rs" height="20">](https://docs.rs/padjust)
 [<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/Yunuuuu/padjust/ci.yml?branch=main&style=for-the-badge" height="20">](https://github.com/Yunuuuu/padjust/actions?query=branch%3Amain)
 
-`padjust` is a Rust library for multiple testing correction that computes
-**correctly rounded IEEE 754 adjusted p-values (round-to-nearest-even,
-≤ 0.5 ULP)** for both `f64` and `f32` across all supported methods while
-maintaining high performance.
+`padjust` is a fast Rust library for multiple testing correction that computes
+**correctly rounded IEEE 754 adjusted p-values** for both `f64` and `f32`.
+For selected `f64` inputs, tests compare adjusted values or rejection decisions
+with results from R (`stats::p.adjust`, Bioconductor `multtest` and `qvalue`)
+and Python (`statsmodels`, `py-qvalue`).
 
-All methods work in place on slices or iterators of mutable references.
-On slices, `Bonferroni`, `Sidak`, and `None` need no heap allocation on the
-fast path.
+All methods work in place on slices or iterators of mutable references,
+leaving `NaN` values untouched and excluded from the default `n`. On slices,
+`Bonferroni`, `Sidak`, and `None` need no heap allocation on the fast path.
 
 ## Methods
 
-| Variant                      | Controls | Time complexity              |
+| Variant                      | Target   | Time complexity              |
 | ---------------------------- | -------- | ---------------------------- |
 | `Method::Bonferroni`         | FWER     | $O(n)$                       |
 | `Method::Sidak`              | FWER     | $O(n)$ (worst $O(n \log n)$) |
@@ -31,20 +32,36 @@ fast path.
 | `Method::TwoStageBKY`        | FDR      | $O(n)$ (worst $O(n \log n)$) |
 | `Method::None`               | —        | $O(n)$                       |
 
-Every method guarantees **correctly rounded IEEE 754 output** (round-to-nearest-even,
-≤ 0.5 ULP) over all finite inputs in `[0.0, 1.0]` (both normal and subnormal,
-for both `f64` and `f32`).
+## Precision
+
+Every adjusted p-value is **correctly rounded** (round-to-nearest-even, ≤ 0.5 ULP)
+for all finite inputs in `[0.0, 1.0]`, including subnormals, for both `f64` and
+`f32`. In other words, each output is the exact floating-point value you would
+get by evaluating the formula in infinite precision and rounding once to the
+target type—avoiding the intermediate rounding drift that standard
+floating-point implementations can accumulate on extreme p-values or large
+comparison counts.
+
+```rust
+use padjust::Method;
+
+// BH: exact `0.375 * 6 / 5 = 0.45` (`0.375 = 3/8` is exact in `f64`).
+// R (`stats::p.adjust`) and Python (`statsmodels`) both return `0.44999999999999996`.
+let mut bh = [0.375_f64; 5];
+Method::BH.adjust_with_n(&mut bh, 6).unwrap();
+assert_eq!(bh[4], 0.45);
+
+// Šidák: exact `1 - (1 - 1e-12)^10` rounds to `9.999999999955e-12`.
+// R (`multtest`) returns `9.999778782798785e-12`;
+// Python (`statsmodels`) returns `9.999999999954999e-12`.
+let mut sidak = [1e-12_f64];
+Method::Sidak.adjust_with_n(&mut sidak, 10).unwrap();
+assert_eq!(sidak[0], 9.999_999_999_955e-12);
+```
 
 ## `no_std`
 
 `padjust` is `#![no_std]` (requiring `alloc`) out of the box on Rust 1.85 or later.
-
-## R compatibility
-
-Methods shared with R's `stats::p.adjust` and Bioconductor's `qvalue` agree up
-to R's floating-point rounding (where R can drift by 1 or more ULP on extreme
-p-values or ill-conditioned ratios, `padjust` returns the correctly rounded
-`f64` value). `NaN` values stay in place and do not count toward the default `n`.
 
 ## Usage
 
