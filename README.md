@@ -15,6 +15,10 @@ All methods work in place on slices or iterators of mutable references,
 leaving `NaN` values untouched and excluded from the default `n`. On slices,
 `Bonferroni`, `Sidak`, and `None` need no heap allocation on the fast path.
 
+## `no_std`
+
+`padjust` is `#![no_std]` (requiring `alloc`) out of the box on Rust 1.85 or later.
+
 ## Methods
 
 | Variant                      | Target   | Time complexity              |
@@ -58,10 +62,6 @@ let mut sidak = [1e-12_f64];
 Method::Sidak.adjust_with_n(&mut sidak, 10).unwrap();
 assert_eq!(sidak[0], 9.999_999_999_955e-12);
 ```
-
-## `no_std`
-
-`padjust` is `#![no_std]` (requiring `alloc`) out of the box on Rust 1.85 or later.
 
 ## Usage
 
