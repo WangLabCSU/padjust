@@ -814,47 +814,27 @@ pub(crate) fn resolve_n(explicit_n: Option<usize>, n_non_nan: usize) -> Result<u
 }
 
 pub(crate) fn validate_slice<T: Float>(p: &[T]) -> Result<usize, Error> {
-    // Fixed chunk size keeps the inner loop branchless (no early return) so
-    // LLVM can auto-vectorize validation and non-NaN counting.
-    const CHUNK: usize = 64;
-
-    let mut n_non_nan = 0_usize;
-    let chunks = p.chunks_exact(CHUNK);
-    let remainder = chunks.remainder();
-
-    for (chunk_idx, chunk) in chunks.enumerate() {
-        let mut chunk_non_nan = 0_usize;
-        let mut has_invalid = false;
-        for &value in chunk {
-            // Ordered comparisons return false for NaN, so `< 0.0` or `> 1.0`
-            // flags exactly non-NaN out-of-range values (including ±inf).
-            has_invalid |= value < T::ZERO;
-            has_invalid |= value > T::ONE;
-            chunk_non_nan += usize::from(!value.is_nan());
-        }
-        if has_invalid {
-            // Cold path: rescan the failing chunk to report the first bad index.
-            let base = chunk_idx * CHUNK;
-            for (offset, &value) in chunk.iter().enumerate() {
-                if value < T::ZERO || value > T::ONE {
-                    return Err(Error::InvalidPValue {
-                        index: base + offset,
-                        value: value.into(),
-                    });
-                }
-            }
-            unreachable!();
-        }
-        n_non_nan += chunk_non_nan;
+    let mut all_valid = true;
+    for &value in p {
+        all_valid &= value >= T::ZERO;
+        all_valid &= value <= T::ONE;
     }
+    if all_valid {
+        return Ok(p.len());
+    }
+    validate_slice_slow(p)
+}
 
-    let base = p.len() - remainder.len();
-    for (offset, &value) in remainder.iter().enumerate() {
+#[cold]
+#[inline(never)]
+fn validate_slice_slow<T: Float>(p: &[T]) -> Result<usize, Error> {
+    let mut n_non_nan = 0_usize;
+    for (index, &value) in p.iter().enumerate() {
         if (T::ZERO..=T::ONE).contains(&value) {
             n_non_nan += 1;
         } else if !value.is_nan() {
             return Err(Error::InvalidPValue {
-                index: base + offset,
+                index,
                 value: value.into(),
             });
         }
@@ -864,56 +844,20 @@ pub(crate) fn validate_slice<T: Float>(p: &[T]) -> Result<usize, Error> {
 
 /// Validates every element in `p`, returning `(n_non_nan, is_sorted_without_nans)`.
 fn validate_slice_with_order<T: Float>(p: &[T]) -> Result<(usize, bool), Error> {
-    const CHUNK: usize = 64;
-
-    let mut n_non_nan = 0_usize;
+    let Some((&first, rest)) = p.split_first() else {
+        return Ok((0, true));
+    };
+    let mut all_valid = first >= T::ZERO && first <= T::ONE;
     let mut is_sorted = true;
-    let mut prev = T::ZERO;
-    let chunks = p.chunks_exact(CHUNK);
-    let remainder = chunks.remainder();
-
-    for (chunk_idx, chunk) in chunks.enumerate() {
-        let mut chunk_non_nan = 0_usize;
-        let mut has_invalid = false;
-        for &value in chunk {
-            has_invalid |= value < T::ZERO;
-            has_invalid |= value > T::ONE;
-            chunk_non_nan += usize::from(!value.is_nan());
-            // `prev <= value` is false if `value` is `NaN` or out of order.
-            is_sorted &= prev <= value;
-            prev = value;
-        }
-        if has_invalid {
-            let base = chunk_idx * CHUNK;
-            for (offset, &value) in chunk.iter().enumerate() {
-                if value < T::ZERO || value > T::ONE {
-                    return Err(Error::InvalidPValue {
-                        index: base + offset,
-                        value: value.into(),
-                    });
-                }
-            }
-            unreachable!();
-        }
-        n_non_nan += chunk_non_nan;
+    for (&prev, &curr) in p[..rest.len()].iter().zip(rest) {
+        all_valid &= curr >= T::ZERO;
+        all_valid &= curr <= T::ONE;
+        is_sorted &= prev <= curr;
     }
-
-    let base = p.len() - remainder.len();
-    for (offset, &value) in remainder.iter().enumerate() {
-        if (T::ZERO..=T::ONE).contains(&value) {
-            n_non_nan += 1;
-            is_sorted &= prev <= value;
-            prev = value;
-        } else if value.is_nan() {
-            is_sorted = false;
-        } else {
-            return Err(Error::InvalidPValue {
-                index: base + offset,
-                value: value.into(),
-            });
-        }
+    if all_valid {
+        return Ok((p.len(), is_sorted));
     }
-    Ok((n_non_nan, is_sorted && n_non_nan == p.len()))
+    Ok((validate_slice_slow(p)?, false))
 }
 
 pub(crate) fn validate_iter<T: Float, I: Iterator<Item = T>>(iter: I) -> Result<usize, Error> {
