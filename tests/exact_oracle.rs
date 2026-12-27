@@ -927,3 +927,153 @@ fn adversarial_sub_105_bit_midpoints_match_exact_oracle() {
     Method::HolmSidak.adjust(&mut hs).expect("valid");
     assert_eq!(hs[0].to_bits(), 0.75_f64.to_bits() - 1);
 }
+
+fn assert_f32_avoids_double_rounding(
+    method: Method,
+    input: &[f32],
+    n: usize,
+    idx: usize,
+    want_f32: u32,
+    dbl_f32: u32,
+) {
+    let mut p32 = input.to_vec();
+    method.adjust_with_n(&mut p32, n).expect("valid f32 slice");
+    assert_eq!(
+        p32[idx].to_bits(),
+        want_f32,
+        "{method:?} slice f32 double-rounding failure: got 0x{:08x}, want 0x{want_f32:08x}",
+        p32[idx].to_bits()
+    );
+
+    let mut p32_iter = input.to_vec();
+    method
+        .adjust_iter_with_n(p32_iter.iter_mut(), n)
+        .expect("valid f32 iter");
+    assert_eq!(
+        p32_iter[idx].to_bits(),
+        want_f32,
+        "{method:?} iter f32 double-rounding failure: got 0x{:08x}, want 0x{want_f32:08x}",
+        p32_iter[idx].to_bits()
+    );
+
+    // Confirm that naive `adjust_f64 as f32` really would double-round wrongly here.
+    let mut p64: Vec<f64> = input.iter().map(|&x| f64::from(x)).collect();
+    method.adjust_with_n(&mut p64, n).expect("valid f64");
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "verify double-rounding baseline"
+    )]
+    let naive = p64[idx] as f32;
+    assert_eq!(
+        naive.to_bits(),
+        dbl_f32,
+        "{method:?} expected double-rounded f64->f32 to be 0x{dbl_f32:08x}, got 0x{:08x}",
+        naive.to_bits()
+    );
+    assert_ne!(want_f32, dbl_f32);
+}
+
+#[test]
+fn adversarial_f32_eliminates_double_rounding() {
+    // Each case below is constructed so the exact mathematical result lands
+    // within 0.5 ULP of `f64` from an `f32` midpoint on the side opposite its
+    // even `f32` neighbor, meaning `RN_f32(RN_f64(exact))` is WRONG by 1 ULP
+    // while `RN_f32(RTO_f64(exact))` produces the exact single-rounded `f32`.
+    let check = assert_f32_avoids_double_rounding;
+
+    // Sidak and Holm-Sidak (`exp = 3`): both normal Ziv path and `sidak_tiny` (`ToOddDown`).
+    check(
+        Method::Sidak,
+        &[f32::from_bits(0x2380_0001)],
+        3,
+        0,
+        0x2440_0001,
+        0x2440_0002,
+    );
+    check(
+        Method::HolmSidak,
+        &[f32::from_bits(0x2380_0001)],
+        3,
+        0,
+        0x2440_0001,
+        0x2440_0002,
+    );
+    check(
+        Method::Sidak,
+        &[f32::from_bits(0x2180_0001)],
+        3,
+        0,
+        0x2240_0001,
+        0x2240_0002,
+    );
+    check(
+        Method::HolmSidak,
+        &[f32::from_bits(0x2180_0001)],
+        3,
+        0,
+        0x2240_0001,
+        0x2240_0002,
+    );
+
+    // Benjamini-Yekutieli (`n = 750`, `rank = 1`): normal p-value near f32 midpoint.
+    check(
+        Method::BY,
+        &[f32::from_bits(0x3856_5007)],
+        750,
+        0,
+        0x3e8d_3afb,
+        0x3e8d_3afc,
+    );
+
+    // Two-stage BKY (`n = 3`, `rank = 1`): `w / (1 - w)` slightly above an f32 midpoint.
+    check(
+        Method::TwoStageBKY,
+        &[f32::from_bits(0x2380_0003)],
+        3,
+        0,
+        0x2440_0005,
+        0x2440_0004,
+    );
+
+    // QValue(Fixed): `p_f32 * pi0_f64` slightly below an f32 midpoint.
+    check(
+        Method::QValue(Pi0::fixed(f64::from_bits(0x3fe0_0000_0fff_ffe0)).expect("valid pi0")),
+        &[f32::from_bits(0x3e80_0001)],
+        1,
+        0,
+        0x3e00_0001,
+        0x3e00_0002,
+    );
+
+    // QValue(Lambda): tiny `lambda = 2^-55` pushes exact `3 * p / (1 - lambda)`
+    // strictly above an f32 midpoint (`ToOddUp`).
+    check(
+        Method::QValue(Pi0::lambda(f64::from_bits(((1023 - 55) as u64) << 52)).expect("valid")),
+        &[f32::from_bits(0x2380_0003), 0.5, 0.5, 0.5],
+        4,
+        0,
+        0x2440_0005,
+        0x2440_0004,
+    );
+
+    // Large-count integer scaling (`n > 2^29`) across Bonferroni, Holm, Hochberg,
+    // Hommel, BH, and TwoStageBH.
+    #[cfg(target_pointer_width = "64")]
+    for method in [
+        Method::Bonferroni,
+        Method::Holm,
+        Method::Hochberg,
+        Method::Hommel,
+        Method::BH,
+        Method::TwoStageBH,
+    ] {
+        check(
+            method,
+            &[f32::from_bits(0x2f05_f645)],
+            4_103_821_594,
+            0,
+            0x3f00_0005,
+            0x3f00_0004,
+        );
+    }
+}

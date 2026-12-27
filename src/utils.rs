@@ -13,6 +13,12 @@ const FEW_UNIQUE_TABLE: usize = 128;
 /// Stack-backed threshold for small slices (2 KB stack frame, fits in one page).
 const SMALL_SORT_THRESHOLD: usize = 128;
 
+/// Whether a `Vec<u64>` allocation has compatible size and alignment to be
+/// reused in place as a `[MaybeUninit<f64>]` / `[f64]` scratch buffer.
+/// False on targets (such as `m68k`) where `align_of::<f64>() > align_of::<u64>()`.
+const CAN_ALIAS_U64_F64: bool = core::mem::size_of::<u64>() == core::mem::size_of::<f64>()
+    && core::mem::align_of::<u64>() >= core::mem::align_of::<f64>();
+
 /// Below this element count, stack-backed `driftsort` avoids radix histogram
 /// initialization overhead and eliminates heap allocation completely.
 const RADIX_THRESHOLD: usize = 512;
@@ -315,9 +321,7 @@ fn apply_sorted_slice_stack<T: Float, const CAP: usize>(
     // SAFETY: `vals_uninit[..m]` was fully initialized above.
     let vals =
         unsafe { core::slice::from_raw_parts_mut(vals_uninit.as_mut_ptr().cast::<f64>(), m) };
-    if !T::IS_F32 && has_inversion {
-        tie_break_top30_vals(order, vals);
-    }
+    T::refine_top30_order(order, vals, has_inversion);
     if vals[m - 1] == 0.0 {
         return;
     }
@@ -378,25 +382,25 @@ fn apply_sorted_slice_radix<T: Float>(
         &mut buf_b.spare_capacity_mut()[..m],
         [&h0, &h1, &h2],
     );
-    let (order, vals_ptr) = if in_a {
-        (
-            &mut buf_a[..],
-            buf_b.as_mut_ptr().cast::<MaybeUninit<f64>>(),
-        )
+    let (order, scratch_u64_ptr) = if in_a {
+        (&mut buf_a[..], buf_b.as_mut_ptr())
     } else {
         // SAFETY: `radix_sort_top30` returning `false` guarantees the final
         // pass wrote all `m` elements of `buf_b`.
         unsafe { buf_b.set_len(m) };
-        (
-            &mut buf_b[..],
-            buf_a.as_mut_ptr().cast::<MaybeUninit<f64>>(),
-        )
+        (&mut buf_b[..], buf_a.as_mut_ptr())
     };
 
-    // SAFETY: `vals_ptr` points to a uniquely owned allocation of at least `m`
-    // `u64`s (same size 8 and alignment 8 as `MaybeUninit<f64>`), disjoint from
-    // `order`.
-    let vals_uninit = unsafe { core::slice::from_raw_parts_mut(vals_ptr, m) };
+    let mut fallback_vals = Vec::<f64>::new();
+    let vals_uninit: &mut [MaybeUninit<f64>] = if CAN_ALIAS_U64_F64 {
+        // SAFETY: `CAN_ALIAS_U64_F64` guarantees `f64` has identical size and
+        // no stricter alignment than `u64`; `scratch_u64_ptr` points to a
+        // uniquely owned allocation of at least `m` `u64`s disjoint from `order`.
+        unsafe { core::slice::from_raw_parts_mut(scratch_u64_ptr.cast::<MaybeUninit<f64>>(), m) }
+    } else {
+        fallback_vals.reserve(m);
+        &mut fallback_vals.spare_capacity_mut()[..m]
+    };
     let mut has_inversion = false;
     let mut prev = 0.0_f64;
     let p_ptr = p.as_ptr();
@@ -412,9 +416,7 @@ fn apply_sorted_slice_radix<T: Float>(
     let vals =
         unsafe { core::slice::from_raw_parts_mut(vals_uninit.as_mut_ptr().cast::<f64>(), m) };
 
-    if !T::IS_F32 && has_inversion {
-        tie_break_top30_vals(order, vals);
-    }
+    T::refine_top30_order(order, vals, has_inversion);
 
     if vals[m - 1] == 0.0 {
         return;
@@ -430,6 +432,7 @@ fn apply_sorted_slice_radix<T: Float>(
 }
 
 #[cold]
+#[inline(never)]
 fn apply_sorted_slice_huge<T: Float>(
     p: &mut [T],
     m: usize,
@@ -508,7 +511,7 @@ fn radix_sort_top30(
 
 /// Resolves inversions inside runs of equal top-30-bit keys using the already
 /// gathered contiguous `vals` slice, avoiding random reads back into `p`.
-fn tie_break_top30_vals(order: &mut [u64], vals: &mut [f64]) {
+pub(crate) fn tie_break_top30_vals(order: &mut [u64], vals: &mut [f64]) {
     let m = vals.len();
     let mut i = 1_usize;
     while i < m {
@@ -538,6 +541,7 @@ fn tie_break_top30_vals(order: &mut [u64], vals: &mut [f64]) {
 }
 
 #[cold]
+#[inline(never)]
 fn sort_top30_run(order_run: &mut [u64], vals_run: &mut [f64]) {
     if vals_run.len() <= 32 {
         for j in 1..vals_run.len() {
@@ -629,9 +633,7 @@ fn apply_sorted_iter_stack<T: Float, const CAP: usize>(
     // SAFETY: `vals_uninit[..m]` was fully initialized above.
     let vals =
         unsafe { core::slice::from_raw_parts_mut(vals_uninit.as_mut_ptr().cast::<f64>(), m) };
-    if !T::IS_F32 && has_inversion {
-        tie_break_top30_vals(order, vals);
-    }
+    T::refine_top30_order(order, vals, has_inversion);
     if vals[m - 1] == 0.0 {
         return;
     }
@@ -674,12 +676,24 @@ fn apply_sorted_iter_radix<T: Float>(
     unsafe { buf_a.set_len(m) };
 
     if is_sorted {
-        // SAFETY: `buf_a` is a uniquely owned `Vec<u64>` of length `m`;
-        // `u64` and `f64` share identical size (8) and alignment (8).
-        let vals = unsafe { core::slice::from_raw_parts_mut(buf_a.as_mut_ptr().cast::<f64>(), m) };
-        for (dst, slot) in vals.iter_mut().zip(slots.iter()) {
-            *dst = (**slot).into();
+        let mut fallback_vals = Vec::<f64>::new();
+        let vals_uninit: &mut [MaybeUninit<f64>] = if CAN_ALIAS_U64_F64 {
+            // SAFETY: `CAN_ALIAS_U64_F64` guarantees `f64` has identical size
+            // and no stricter alignment than `u64`; `buf_a` is a uniquely owned
+            // allocation of at least `m` `u64`s.
+            unsafe {
+                core::slice::from_raw_parts_mut(buf_a.as_mut_ptr().cast::<MaybeUninit<f64>>(), m)
+            }
+        } else {
+            fallback_vals.reserve(m);
+            &mut fallback_vals.spare_capacity_mut()[..m]
+        };
+        for (dst, slot) in vals_uninit.iter_mut().zip(slots.iter()) {
+            dst.write((**slot).into());
         }
+        // SAFETY: Every element of `vals_uninit[..m]` was initialized above.
+        let vals =
+            unsafe { core::slice::from_raw_parts_mut(vals_uninit.as_mut_ptr().cast::<f64>(), m) };
         if vals[m - 1] == 0.0 {
             return;
         }
@@ -696,24 +710,25 @@ fn apply_sorted_iter_radix<T: Float>(
         &mut buf_b.spare_capacity_mut()[..m],
         [&h0, &h1, &h2],
     );
-    let (order, vals_ptr) = if in_a {
-        (
-            &mut buf_a[..],
-            buf_b.as_mut_ptr().cast::<MaybeUninit<f64>>(),
-        )
+    let (order, scratch_u64_ptr) = if in_a {
+        (&mut buf_a[..], buf_b.as_mut_ptr())
     } else {
         // SAFETY: `radix_sort_top30` returning `false` guarantees the final
         // pass wrote all `m` elements of `buf_b`.
         unsafe { buf_b.set_len(m) };
-        (
-            &mut buf_b[..],
-            buf_a.as_mut_ptr().cast::<MaybeUninit<f64>>(),
-        )
+        (&mut buf_b[..], buf_a.as_mut_ptr())
     };
 
-    // SAFETY: `vals_ptr` points to a uniquely owned allocation of at least `m`
-    // `u64`s, disjoint from `order`.
-    let vals_uninit = unsafe { core::slice::from_raw_parts_mut(vals_ptr, m) };
+    let mut fallback_vals = Vec::<f64>::new();
+    let vals_uninit: &mut [MaybeUninit<f64>] = if CAN_ALIAS_U64_F64 {
+        // SAFETY: `CAN_ALIAS_U64_F64` guarantees `f64` has identical size and
+        // no stricter alignment than `u64`; `scratch_u64_ptr` points to a
+        // uniquely owned allocation of at least `m` `u64`s disjoint from `order`.
+        unsafe { core::slice::from_raw_parts_mut(scratch_u64_ptr.cast::<MaybeUninit<f64>>(), m) }
+    } else {
+        fallback_vals.reserve(m);
+        &mut fallback_vals.spare_capacity_mut()[..m]
+    };
     let mut has_inversion = false;
     let mut prev_f64 = 0.0_f64;
     for (dst, &entry) in vals_uninit.iter_mut().zip(order.iter()) {
@@ -728,9 +743,7 @@ fn apply_sorted_iter_radix<T: Float>(
     let vals =
         unsafe { core::slice::from_raw_parts_mut(vals_uninit.as_mut_ptr().cast::<f64>(), m) };
 
-    if !T::IS_F32 && has_inversion {
-        tie_break_top30_vals(order, vals);
-    }
+    T::refine_top30_order(order, vals, has_inversion);
 
     if vals[m - 1] == 0.0 {
         return;
@@ -744,6 +757,7 @@ fn apply_sorted_iter_radix<T: Float>(
 }
 
 #[cold]
+#[inline(never)]
 fn apply_sorted_iter_huge<T: Float>(
     slots: &mut [&mut T],
     n: usize,

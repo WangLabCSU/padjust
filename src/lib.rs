@@ -1,4 +1,4 @@
-//! Multiple-testing p-value adjustment in Rust with correctly rounded `f64` precision.
+//! Multiple-testing p-value adjustment in Rust with correctly rounded IEEE 754 precision.
 //!
 //! Use [`Method::adjust`] for slices or [`Method::adjust_iter`] for iterators
 //! of mutable references. Both adjust p-values in place and leave `NaN` values
@@ -6,17 +6,17 @@
 //!
 //! # Precision
 //!
-//! Every method computes the **correctly rounded `f64` result** (IEEE 754
-//! round-to-nearest-even, ≤ 0.5 ULP) across all finite `f64` inputs in
-//! `[0.0, 1.0]` (both normal and subnormal). Fast paths use error-bounded
-//! enclosures and fall back to exact rational (`u128` / `BigUint`) or unbounded
-//! adaptive-precision Ziv refinement whenever a result is near an `f64`
-//! midpoint. For [`Method::QValue`], the Bioconductor `lambda` grid and cubic
-//! smoothing spline weights are treated as exact `f64` constants with exact
-//! arithmetic thereafter.
+//! Every method computes the **correctly rounded IEEE 754 result**
+//! (round-to-nearest-even, ≤ 0.5 ULP) for both `f64` and `f32` across all
+//! finite inputs in `[0.0, 1.0]` (both normal and subnormal). Fast paths use
+//! error-bounded enclosures and fall back to exact rational (`u128` / `BigUint`)
+//! or unbounded adaptive-precision Ziv refinement whenever a result is near a
+//! midpoint. `f32` inputs use round-to-odd `f64` intermediates so the final
+//! conversion to `f32` incurs no double rounding. For [`Method::QValue`], the
+//! Bioconductor `lambda` grid and cubic smoothing spline weights are treated as
+//! exact `f64` constants with exact arithmetic thereafter.
 //!
-//! `f32` inputs are computed to the correctly rounded `f64` value and rounded
-//! to `f32` on write-back. The crate supports `no_std` with `alloc`.
+//! The crate supports `no_std` with `alloc`.
 //!
 //! # Methods
 //!
@@ -82,12 +82,9 @@ use core::fmt;
 use core::str::FromStr;
 
 mod algorithms;
-mod big_uint;
 mod error;
-mod exact;
 mod float;
-mod fma;
-mod two_float;
+mod numeric;
 mod utils;
 
 pub use crate::algorithms::Pi0;
@@ -1073,9 +1070,31 @@ mod tests {
                 method.adjust_with_n(&mut want64, n).expect("valid f64");
 
                 for (i, (&g, &w)) in got32.iter().zip(want64.iter()).enumerate() {
-                    #[expect(clippy::cast_possible_truncation, reason = "round the f64 result once")]
+                    #[expect(clippy::cast_possible_truncation, reason = "compare against f64 rounded to f32")]
                     let want = if p[i].is_nan() { p[i] } else { w as f32 };
-                    prop_assert_eq!(g.to_bits(), want.to_bits(), "method={} idx={}", method, i);
+                    if g.to_bits() != want.to_bits() {
+                        // Single-rounded `f32` can differ from `RN_f32(RN_f64(exact))`
+                        // by 1 ULP only when `RN_f64(exact)` landed on the exact `f32`
+                        // midpoint (normal or subnormal) between `want` and `g`.
+                        prop_assert_eq!(
+                            g.to_bits().abs_diff(want.to_bits()),
+                            1,
+                            "unexpected f32 mismatch for method={} idx={}: g={:?}, w={:?}",
+                            method,
+                            i,
+                            g,
+                            w
+                        );
+                        prop_assert_eq!(
+                            w.to_bits(),
+                            f64::midpoint(f64::from(want), f64::from(g)).to_bits(),
+                            "unexpected non-midpoint f32 mismatch for method={} idx={}: g={:?}, w={:?}",
+                            method,
+                            i,
+                            g,
+                            w
+                        );
+                    }
                     prop_assert!(p[i].is_nan() || (0.0..=1.0).contains(&g));
                 }
             }

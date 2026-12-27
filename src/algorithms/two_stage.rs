@@ -1,24 +1,24 @@
 use core::cmp::Ordering;
 
-use crate::big_uint::BigUint;
-use crate::exact::{
-    TieBreak, cmp_prod_usize, decompose_pos, round_big_ratio, round_mul_div_u64, round_ratio_u128,
+use crate::numeric::compare::cmp_prod_usize;
+use crate::numeric::exact::{round_big_ratio, round_mul_div_u64, round_ratio_u128};
+use crate::numeric::fma::fma;
+use crate::numeric::rounding::decompose_pos;
+use crate::numeric::scale::{is_large_usize, scale_ratio_u64, usize_to_f64};
+use crate::numeric::subnormal::{
+    LIFT_BOUND_MAX, NORMAL_SAFE, lift_by_tiny, lift_subnormal, lifted_upper_bound, upper_bound,
 };
-use crate::fma::fma;
-use crate::two_float::TwoFloat;
+use crate::numeric::{BigUint, RoundTarget, TwoFloat};
 use crate::utils::{apply_sorted_iter, apply_sorted_slice};
 use crate::{Error, Float};
 
-use super::{
-    NORMAL_SAFE, clamp_one, is_large_usize, lift_by_tiny, lift_subnormal, lifted_upper_bound,
-    max_non_nan, min_non_nan, scale_ratio_u64, upper_bound, usize_to_f64,
-};
+use super::scan::{clamp_one, max_non_nan, min_non_nan};
 
 pub(crate) fn two_stage_bh_slice<T: Float>(
     p: &mut [T],
     explicit_n: Option<usize>,
 ) -> Result<(), Error> {
-    apply_sorted_slice(p, explicit_n, two_stage_impl::<false>)
+    apply_sorted_slice(p, explicit_n, two_stage_impl::<false, T::Round>)
 }
 
 pub(crate) fn two_stage_bh<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
@@ -26,14 +26,14 @@ where
     T: Float + 'a,
     I: Iterator<Item = &'a mut T>,
 {
-    apply_sorted_iter(iter, explicit_n, two_stage_impl::<false>)
+    apply_sorted_iter(iter, explicit_n, two_stage_impl::<false, T::Round>)
 }
 
 pub(crate) fn two_stage_bky_slice<T: Float>(
     p: &mut [T],
     explicit_n: Option<usize>,
 ) -> Result<(), Error> {
-    apply_sorted_slice(p, explicit_n, two_stage_impl::<true>)
+    apply_sorted_slice(p, explicit_n, two_stage_impl::<true, T::Round>)
 }
 
 pub(crate) fn two_stage_bky<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
@@ -41,361 +41,278 @@ where
     T: Float + 'a,
     I: Iterator<Item = &'a mut T>,
 {
-    apply_sorted_iter(iter, explicit_n, two_stage_impl::<true>)
+    apply_sorted_iter(iter, explicit_n, two_stage_impl::<true, T::Round>)
 }
 
-fn two_stage_impl<const BKY: bool>(sorted: &mut [f64], n: usize) {
+fn two_stage_impl<const BKY: bool, R: RoundTarget>(sorted: &mut [f64], n: usize) {
     #[cold]
-    fn two_stage_scale_large<const BKY: bool>(sorted: &mut [f64], n: usize) {
-        two_stage_scale::<BKY, true>(sorted, n);
+    #[inline(never)]
+    fn large_cold<const BKY: bool, R: RoundTarget>(sorted: &mut [f64], n: usize) {
+        two_stage_scale::<BKY, true, false, R>(sorted, n);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn subnormal_cold<const BKY: bool, R: RoundTarget>(sorted: &mut [f64], n: usize) {
+        two_stage_scale::<BKY, false, true, R>(sorted, n);
     }
 
     if sorted.last().is_none_or(|&s| s == 0.0) {
         return;
     }
     if is_large_usize(n) {
-        two_stage_scale_large::<BKY>(sorted, n);
+        large_cold::<BKY, R>(sorted, n);
+    } else if n == sorted.len() && sorted[sorted.len() - 1] < f64::MIN_POSITIVE {
+        subnormal_cold::<BKY, R>(sorted, n);
     } else {
-        two_stage_scale::<BKY, false>(sorted, n);
+        two_stage_scale::<BKY, false, false, R>(sorted, n);
+    }
+}
+
+struct TwoStageState {
+    first_rank: usize,
+    min_level: f64,
+    lo_bound: f64,
+    hi_bound: f64,
+}
+
+impl TwoStageState {
+    #[inline]
+    fn new<const BKY: bool, const SUBNORMAL: bool>(len: usize) -> Self {
+        let min_level = 1.0_f64;
+        let (lo_bound, hi_bound) = ratio_bounds::<BKY, SUBNORMAL>(min_level);
+        Self {
+            first_rank: len,
+            min_level,
+            lo_bound,
+            hi_bound,
+        }
+    }
+
+    #[inline]
+    fn update_min<const BKY: bool, const SUBNORMAL: bool>(&mut self, candidate: f64) {
+        self.min_level = min_non_nan(self.min_level, candidate);
+        (self.lo_bound, self.hi_bound) = ratio_bounds::<BKY, SUBNORMAL>(self.min_level);
     }
 }
 
 /// Find the smallest significance level that rejects each hypothesis in
-/// the sorted `sorted`, capped at 1. `n` is the total number of tests.
+/// ascending `sorted`, capped at 1. `n` is the total number of tests.
 ///
-/// The optimized two-pointer loop only moves `first_rank` toward zero, reducing
-/// the scan from `O(n²)` to `O(n)`.
+/// The two-pointer loop only moves `first_rank` toward zero (`O(n)` after sort).
+/// When `SUBNORMAL = true`, values are lifted by `2^768` to stay free of x86
+/// subnormal FP assists.
 #[inline(never)]
-fn two_stage_scale<const BKY: bool, const LARGE: bool>(sorted: &mut [f64], n: usize) {
-    if n == sorted.len() && !LARGE && sorted[sorted.len() - 1] < f64::MIN_POSITIVE {
-        two_stage_scale_subnormal::<BKY>(sorted, n);
-        return;
-    }
-
+fn two_stage_scale<const BKY: bool, const LARGE: bool, const SUBNORMAL: bool, R: RoundTarget>(
+    sorted: &mut [f64],
+    n: usize,
+) {
     let total_f = usize_to_f64::<LARGE>(n);
-    let mut min_level = 1.0_f64;
-    let (mut lo_bound, mut hi_bound) = ratio_bounds::<BKY>(min_level);
-    let mut first_rank = sorted.len();
+    let mut state = TwoStageState::new::<BKY, SUBNORMAL>(sorted.len());
 
-    // Only the last missing p = 1 (at rank n) can lower the running minimum;
-    // handle it once up front so the main loop needs no `Chain` or bounds checks.
-    if n > sorted.len() {
-        advance_two_stage::<BKY, LARGE>(
-            sorted,
-            n,
-            total_f,
-            1.0,
-            n,
-            &mut first_rank,
-            &mut min_level,
-            &mut lo_bound,
-            &mut hi_bound,
-        );
+    if !SUBNORMAL && n > sorted.len() {
+        advance_two_stage::<BKY, LARGE, SUBNORMAL, R>(sorted, n, total_f, 1.0, n, &mut state);
     }
 
     for i in (0..sorted.len()).rev() {
         let p = sorted[i];
-        first_rank = first_rank.min(i);
-        advance_two_stage::<BKY, LARGE>(
-            sorted,
-            n,
-            total_f,
-            p,
-            i + 1,
-            &mut first_rank,
-            &mut min_level,
-            &mut lo_bound,
-            &mut hi_bound,
-        );
-        sorted[i] = min_level;
-    }
-}
-
-#[cold]
-fn two_stage_scale_subnormal<const BKY: bool>(sorted: &mut [f64], n: usize) {
-    let total_f = usize_to_f64::<false>(n);
-    let mut min_level = 1.0_f64;
-    let mut lo_lifted = f64::INFINITY;
-    let mut hi_lifted = f64::INFINITY;
-    let mut first_rank = sorted.len();
-
-    let update_lifted_bounds = |level: f64| -> (f64, f64) {
-        if level >= f64::from_bits(((1023 - 256) as u64) << 52) {
-            (f64::INFINITY, f64::INFINITY)
-        } else {
-            let lifted = lift_by_tiny(level);
-            let lo = max_non_nan(lifted * (1.0 - 8.0 * f64::EPSILON), 0.0);
-            let hi = lifted_upper_bound(level);
-            (lo, hi)
-        }
-    };
-
-    let eval_sub = |p: f64, count: usize, rank: usize| -> f64 {
-        if p == 0.0 {
-            return p;
-        }
-        // For subnormal `p < 2^-1022` and `count <= 2^53`, `p * count / rank < 2^-969 << 2^-185`,
-        // so BKY's `w / (rank - w)` rounds identically to `w / rank` with ties broken upward.
-        let tie = if BKY { TieBreak::Up } else { TieBreak::ToEven };
-        clamp_one(round_mul_div_u64(p, count, rank, tie))
-    };
-
-    for i in (0..sorted.len()).rev() {
-        let p = sorted[i];
-        let p_lifted = lift_subnormal(p);
-        let rank = i + 1;
-        let rank_f = usize_to_f64::<false>(rank);
-        first_rank = first_rank.min(i);
-        let mut count = n - first_rank;
-        let mut count_f = usize_to_f64::<false>(count);
-        let mut s_num = p_lifted * count_f;
-
-        while s_num <= hi_lifted * rank_f {
-            while first_rank > 0 && s_num < lo_lifted * rank_f {
-                let first_p = sorted[first_rank - 1];
-                let f_lifted = lift_subnormal(first_p);
-                if f_lifted * total_f <= hi_lifted * usize_to_f64::<false>(first_rank) {
-                    break;
-                }
-                first_rank -= 1;
-                count = n - first_rank;
-                count_f = usize_to_f64::<false>(count);
-                s_num = p_lifted * count_f;
-            }
-            if s_num > hi_lifted * rank_f {
-                break;
-            }
-            if first_rank == 0 {
-                let second = eval_sub(p, count, rank);
-                min_level = min_non_nan(min_level, second);
-                (lo_lifted, hi_lifted) = update_lifted_bounds(min_level);
-                break;
-            }
-            let first_p = sorted[first_rank - 1];
-            let f_num = lift_subnormal(first_p) * total_f;
-            let fr_f = usize_to_f64::<false>(first_rank);
-            let lhs = f_num * rank_f;
-            let rhs = s_num * fr_f;
-            if first_p == 0.0 || lhs < rhs * (1.0 - 8.0 * f64::EPSILON) {
-                let second = eval_sub(p, count, rank);
-                min_level = min_non_nan(min_level, second);
-                (lo_lifted, hi_lifted) = update_lifted_bounds(min_level);
-                break;
-            }
-            if lhs > rhs * (1.0 + 8.0 * f64::EPSILON) && s_num < lo_lifted * rank_f {
-                if f_num <= hi_lifted * fr_f {
-                    let first = eval_sub(first_p, n, first_rank);
-                    min_level = min_non_nan(min_level, first);
-                    (lo_lifted, hi_lifted) = update_lifted_bounds(min_level);
-                }
-                first_rank -= 1;
-                count = n - first_rank;
-                count_f = usize_to_f64::<false>(count);
-                s_num = p_lifted * count_f;
-                continue;
-            }
-            let second = eval_sub(p, count, rank);
-            if second >= min_level {
-                break;
-            }
-            if f_num <= hi_lifted * fr_f {
-                let first = eval_sub(first_p, n, first_rank);
-                if first <= second {
-                    min_level = min_non_nan(min_level, second);
-                    (lo_lifted, hi_lifted) = update_lifted_bounds(min_level);
-                    break;
-                }
-                min_level = min_non_nan(min_level, first);
-                (lo_lifted, hi_lifted) = update_lifted_bounds(min_level);
-            }
-            first_rank -= 1;
-            count = n - first_rank;
-            count_f = usize_to_f64::<false>(count);
-            s_num = p_lifted * count_f;
-        }
-        sorted[i] = min_level;
+        state.first_rank = state.first_rank.min(i);
+        advance_two_stage::<BKY, LARGE, SUBNORMAL, R>(sorted, n, total_f, p, i + 1, &mut state);
+        sorted[i] = state.min_level;
     }
 }
 
 #[inline(always)]
 #[expect(
     clippy::inline_always,
-    clippy::too_many_arguments,
-    reason = "inner step shared by padding and main loop; inlining avoids pointer indirection"
+    reason = "inner step shared by padding and main loop; specialized on LARGE and SUBNORMAL"
 )]
-fn advance_two_stage<const BKY: bool, const LARGE: bool>(
+fn advance_two_stage<const BKY: bool, const LARGE: bool, const SUBNORMAL: bool, R: RoundTarget>(
     sorted: &[f64],
     n: usize,
     total_f: f64,
     p: f64,
     rank: usize,
-    first_rank: &mut usize,
-    min_level: &mut f64,
-    lo_bound: &mut f64,
-    hi_bound: &mut f64,
+    state: &mut TwoStageState,
 ) {
+    let p_work = if SUBNORMAL { lift_subnormal(p) } else { p };
     let rank_f = usize_to_f64::<LARGE>(rank);
-    let mut count = n - *first_rank;
-    let mut count_f = usize_to_f64::<LARGE>(count);
-    let mut s_num = p * count_f;
-    while s_num <= *hi_bound * rank_f {
-        // Fast-skip steps guaranteed to have `second < min_level <= first`.
-        while *first_rank > 0 && s_num < *lo_bound * rank_f {
-            let first_p = sorted[*first_rank - 1];
-            if first_p * total_f <= *hi_bound * usize_to_f64::<LARGE>(*first_rank) {
+    let mut count = n - state.first_rank;
+    let mut s_num = p_work * usize_to_f64::<LARGE>(count);
+    while s_num <= state.hi_bound * rank_f {
+        while state.first_rank > 0 && s_num < state.lo_bound * rank_f {
+            let first_p = sorted[state.first_rank - 1];
+            let f_work = if SUBNORMAL {
+                lift_subnormal(first_p)
+            } else {
+                first_p
+            };
+            if f_work * total_f <= state.hi_bound * usize_to_f64::<LARGE>(state.first_rank) {
                 break;
             }
-            *first_rank -= 1;
-            count = n - *first_rank;
-            count_f = usize_to_f64::<LARGE>(count);
-            s_num = p * count_f;
+            state.first_rank -= 1;
+            count = n - state.first_rank;
+            s_num = p_work * usize_to_f64::<LARGE>(count);
         }
-        if s_num > *hi_bound * rank_f {
+        if s_num > state.hi_bound * rank_f {
             break;
         }
-        if *first_rank == 0 {
-            let second = stage_alpha::<BKY, LARGE>(p, count, rank);
-            *min_level = min_non_nan(*min_level, second);
-            (*lo_bound, *hi_bound) = ratio_bounds::<BKY>(*min_level);
+        if state.first_rank == 0 {
+            let second = eval_stage::<BKY, LARGE, SUBNORMAL, R>(p, count, rank);
+            state.update_min::<BKY, SUBNORMAL>(second);
             break;
         }
 
-        // Compare `first_ratio = first_p * n / first_rank` against
-        // `second_ratio = p * count / rank` cheaply to avoid evaluating both
-        // `stage_alpha` calls when only one determines the next `min_level`.
-        let first_p = sorted[*first_rank - 1];
-        let fr_f = usize_to_f64::<LARGE>(*first_rank);
-        let f_num = first_p * total_f;
+        let first_p = sorted[state.first_rank - 1];
+        let fr_f = usize_to_f64::<LARGE>(state.first_rank);
+        let f_work = if SUBNORMAL {
+            lift_subnormal(first_p)
+        } else {
+            first_p
+        };
+        let f_num = f_work * total_f;
         if first_p == 0.0 {
-            let second = stage_alpha::<BKY, LARGE>(p, count, rank);
-            *min_level = min_non_nan(*min_level, second);
-            (*lo_bound, *hi_bound) = ratio_bounds::<BKY>(*min_level);
+            let second = eval_stage::<BKY, LARGE, SUBNORMAL, R>(p, count, rank);
+            state.update_min::<BKY, SUBNORMAL>(second);
             break;
         }
-        if !LARGE && s_num >= NORMAL_SAFE && f_num >= NORMAL_SAFE {
+        if !LARGE && (SUBNORMAL || (s_num >= NORMAL_SAFE && f_num >= NORMAL_SAFE)) {
             let lhs = f_num * rank_f;
             let rhs = s_num * fr_f;
-            if lhs < rhs * (1.0 - 8.0 * f64::EPSILON) && rhs < 1e300 {
-                let second = stage_alpha::<BKY, LARGE>(p, count, rank);
-                *min_level = min_non_nan(*min_level, second);
-                (*lo_bound, *hi_bound) = ratio_bounds::<BKY>(*min_level);
+            if lhs < rhs * (1.0 - 8.0 * f64::EPSILON) && (SUBNORMAL || rhs < 1e300) {
+                let second = eval_stage::<BKY, LARGE, SUBNORMAL, R>(p, count, rank);
+                state.update_min::<BKY, SUBNORMAL>(second);
                 break;
             }
-            if lhs > rhs * (1.0 + 8.0 * f64::EPSILON) && lhs < 1e300 && s_num < *lo_bound * rank_f {
-                if f_num <= *hi_bound * fr_f {
-                    let first = stage_alpha::<BKY, LARGE>(first_p, n, *first_rank);
-                    *min_level = min_non_nan(*min_level, first);
-                    (*lo_bound, *hi_bound) = ratio_bounds::<BKY>(*min_level);
+            if lhs > rhs * (1.0 + 8.0 * f64::EPSILON)
+                && (SUBNORMAL || lhs < 1e300)
+                && s_num < state.lo_bound * rank_f
+            {
+                if f_num <= state.hi_bound * fr_f {
+                    let first =
+                        eval_stage::<BKY, LARGE, SUBNORMAL, R>(first_p, n, state.first_rank);
+                    state.update_min::<BKY, SUBNORMAL>(first);
                 }
-                *first_rank -= 1;
-                count = n - *first_rank;
-                count_f = usize_to_f64::<LARGE>(count);
-                s_num = p * count_f;
+                state.first_rank -= 1;
+                count = n - state.first_rank;
+                s_num = p_work * usize_to_f64::<LARGE>(count);
                 continue;
             }
         }
 
-        let second = stage_alpha::<BKY, LARGE>(p, count, rank);
-        if second >= *min_level {
+        let second = eval_stage::<BKY, LARGE, SUBNORMAL, R>(p, count, rank);
+        if second >= state.min_level {
             break;
         }
-        if f_num <= *hi_bound * fr_f {
-            let first = stage_alpha::<BKY, LARGE>(first_p, n, *first_rank);
+        if f_num <= state.hi_bound * fr_f {
+            let first = eval_stage::<BKY, LARGE, SUBNORMAL, R>(first_p, n, state.first_rank);
             if first <= second {
-                *min_level = min_non_nan(*min_level, second);
-                (*lo_bound, *hi_bound) = ratio_bounds::<BKY>(*min_level);
+                state.update_min::<BKY, SUBNORMAL>(second);
                 break;
             }
-            *min_level = min_non_nan(*min_level, first);
-            (*lo_bound, *hi_bound) = ratio_bounds::<BKY>(*min_level);
+            state.update_min::<BKY, SUBNORMAL>(first);
         }
-        *first_rank -= 1;
-        count = n - *first_rank;
-        count_f = usize_to_f64::<LARGE>(count);
-        s_num = p * count_f;
+        state.first_rank -= 1;
+        count = n - state.first_rank;
+        s_num = p_work * usize_to_f64::<LARGE>(count);
     }
 }
 
 /// Returns `(lo_bound, hi_bound)` bracketing the `p * count / rank` threshold
 /// corresponding to `level` so cheap `f64` product checks never skip an exact hit.
 #[inline]
-fn ratio_bounds<const BKY: bool>(level: f64) -> (f64, f64) {
-    let ratio = if BKY { level / (1.0 + level) } else { level };
-    let lo = max_non_nan(ratio * (1.0 - 8.0 * f64::EPSILON) - f64::from_bits(2), 0.0);
-    (lo, upper_bound(ratio))
+fn ratio_bounds<const BKY: bool, const SUBNORMAL: bool>(level: f64) -> (f64, f64) {
+    if SUBNORMAL {
+        if level >= LIFT_BOUND_MAX {
+            (f64::INFINITY, f64::INFINITY)
+        } else {
+            let lifted = lift_by_tiny(level);
+            let lo = max_non_nan(lifted * (1.0 - 8.0 * f64::EPSILON), 0.0);
+            (lo, lifted_upper_bound(level))
+        }
+    } else {
+        let ratio = if BKY { level / (1.0 + level) } else { level };
+        let lo = max_non_nan(ratio * (1.0 - 8.0 * f64::EPSILON) - f64::from_bits(2), 0.0);
+        (lo, upper_bound(ratio))
+    }
 }
 
 #[inline]
-fn stage_alpha<const BKY: bool, const LARGE: bool>(p: f64, count: usize, rank: usize) -> f64 {
+fn eval_stage<const BKY: bool, const LARGE: bool, const SUBNORMAL: bool, R: RoundTarget>(
+    p: f64,
+    count: usize,
+    rank: usize,
+) -> f64 {
     if p == 0.0 {
         return p;
     }
-    if !BKY {
-        return clamp_one(scale_ratio_u64::<LARGE>(p, count, rank));
+    if SUBNORMAL {
+        // For subnormal `p < 2^-1022` and `count <= 2^53`, `p * count / rank < 2^-969 << 2^-185`,
+        // so BKY's `w / (rank - w)` rounds identically to `w / rank` with ties broken upward.
+        let tie = if BKY { R::TIE_UP } else { R::TIE };
+        return clamp_one(round_mul_div_u64(p, count, rank, tie));
     }
-
+    if !BKY {
+        return clamp_one(scale_ratio_u64::<LARGE, R>(p, count, rank));
+    }
     if !LARGE {
-        let count_f = usize_to_f64::<false>(count);
-        let rank_f = usize_to_f64::<false>(rank);
-        let prod_hi = p * count_f;
-        let half_rank = 0.5 * rank_f;
-        if prod_hi < half_rank * (1.0 - 4.0 * f64::EPSILON) {
-            if prod_hi >= NORMAL_SAFE {
-                let w = TwoFloat::new_mul_with_fma(p, count_f);
-                if w.hi() >= rank_f * (f64::EPSILON / 4.0) {
-                    let denom = TwoFloat::new_sub(rank_f, w.hi()) - w.lo();
-                    let q = w.hi() / denom.hi();
-                    if q >= NORMAL_SAFE {
-                        let rem = fma(-q, denom.hi(), w.hi())
-                            .and_then(|high_rem| {
-                                let low = fma(-q, denom.lo(), w.lo())?;
-                                Some(high_rem + low)
-                            })
-                            .unwrap_or_else(|| {
-                                let back = TwoFloat::new_mul(q, denom.hi());
-                                (w.hi() - back.hi()) - back.lo() + (w.lo() - q * denom.lo())
-                            });
-                        let corr = rem / denom.hi();
-                        let margin = q * (64.0 * f64::EPSILON * f64::EPSILON);
-                        let lo = q + (corr - margin);
-                        let hi = q + (corr + margin);
-                        if lo.to_bits() == hi.to_bits() {
-                            return clamp_one(lo);
-                        }
-                    }
-                } else {
-                    // `w / (rank - w)` lies in `(w / rank, (w / rank) * (1 + 2 * w / rank))`.
-                    let q = w.hi() / rank_f;
-                    if q >= NORMAL_SAFE {
-                        let rem = fma(-q, rank_f, w.hi()).map_or_else(
-                            || {
-                                let back = TwoFloat::new_mul(q, rank_f);
-                                (w.hi() - back.hi()) - back.lo() + w.lo()
-                            },
-                            |high_rem| high_rem + w.lo(),
-                        );
-                        let corr = rem / rank_f;
-                        let base_margin = 8.0 * f64::EPSILON * f64::EPSILON * q;
-                        let upper_extra = 2.0 * q * q;
-                        let lo = q + (corr - base_margin);
-                        let hi = q + (corr + base_margin + upper_extra);
-                        if lo.to_bits() == hi.to_bits() {
-                            return clamp_one(lo);
-                        }
-                    }
-                }
-            }
-        } else if prod_hi > half_rank * (1.0 + 4.0 * f64::EPSILON) {
-            return 1.0;
+        if let Some(val) = bky_stage_fast::<R>(p, count, rank) {
+            return val;
         }
     }
+    stage_alpha_bky_exact::<R>(p, count, rank)
+}
 
-    stage_alpha_bky_exact(p, count, rank)
+#[inline]
+fn bky_stage_fast<R: RoundTarget>(p: f64, count: usize, rank: usize) -> Option<f64> {
+    let count_f = usize_to_f64::<false>(count);
+    let rank_f = usize_to_f64::<false>(rank);
+    let prod_hi = p * count_f;
+    let half_rank = 0.5 * rank_f;
+    if prod_hi > half_rank * (1.0 + 4.0 * f64::EPSILON) {
+        return Some(1.0);
+    }
+    if prod_hi >= half_rank * (1.0 - 4.0 * f64::EPSILON) || prod_hi < NORMAL_SAFE {
+        return None;
+    }
+    let w = TwoFloat::new_mul_with_fma(p, count_f);
+    if w.hi() >= rank_f * (f64::EPSILON / 4.0) {
+        let denom = TwoFloat::new_sub(rank_f, w.hi()) - w.lo();
+        let q = w.hi() / denom.hi();
+        if q >= NORMAL_SAFE {
+            let rem = fma(-q, denom.hi(), w.hi())
+                .and_then(|high_rem| fma(-q, denom.lo(), w.lo()).map(|low| high_rem + low))
+                .unwrap_or_else(|| {
+                    let back = TwoFloat::new_mul(q, denom.hi());
+                    (w.hi() - back.hi()) - back.lo() + (w.lo() - q * denom.lo())
+                });
+            let corr = rem / denom.hi();
+            let margin = q * (64.0 * f64::EPSILON * f64::EPSILON);
+            return R::ziv_enclose(q, corr, margin).map(clamp_one);
+        }
+    } else {
+        let q = w.hi() / rank_f;
+        if q >= NORMAL_SAFE {
+            let rem = fma(-q, rank_f, w.hi()).map_or_else(
+                || {
+                    let back = TwoFloat::new_mul(q, rank_f);
+                    (w.hi() - back.hi()) - back.lo() + w.lo()
+                },
+                |high_rem| high_rem + w.lo(),
+            );
+            let corr = rem / rank_f;
+            let base_margin = 8.0 * f64::EPSILON * f64::EPSILON * q;
+            return R::ziv_enclose_asymmetric(q, corr, base_margin, base_margin + 2.0 * q * q)
+                .map(clamp_one);
+        }
+    }
+    None
 }
 
 /// Exact IEEE 754 rounding of `min(1, (p * count) / (rank - p * count))`.
 #[cold]
-fn stage_alpha_bky_exact(p: f64, count: usize, rank: usize) -> f64 {
+#[inline(never)]
+fn stage_alpha_bky_exact<R: RoundTarget>(p: f64, count: usize, rank: usize) -> f64 {
     if cmp_prod_usize(p, count, 0.5, rank) != Ordering::Less {
         return 1.0;
     }
@@ -404,11 +321,8 @@ fn stage_alpha_bky_exact(p: f64, count: usize, rank: usize) -> f64 {
     let w_bits = i32::try_from(u128::BITS - w.leading_zeros()).unwrap_or(128);
     let r_bits = i32::try_from(u64::BITS - (rank as u64).leading_zeros()).unwrap_or(64);
 
-    // Any nonzero distance of `w * 2^e / rank` from an `f64` midpoint is at
-    // least `2^-181 * 2^E`, while the positive shift `w / (rank - w) - w / rank`
-    // is `< 2^-184 * 2^E` whenever `w * 2^e / rank < 2^-185`.
     if e + w_bits - r_bits < -185 {
-        return clamp_one(round_ratio_u128(w, rank as u64, e, TieBreak::Up));
+        return clamp_one(round_ratio_u128(w, rank as u64, e, R::TIE_UP));
     }
 
     let (num, den) = if e <= 0 {
@@ -422,7 +336,7 @@ fn stage_alpha_bky_exact(p: f64, count: usize, rank: usize) -> f64 {
         let den = BigUint::from_u64(rank as u64).sub(&num);
         (num, den)
     };
-    clamp_one(round_big_ratio(&num, &den, 0, TieBreak::ToEven))
+    clamp_one(round_big_ratio(&num, &den, 0, R::TIE))
 }
 
 #[cfg(test)]

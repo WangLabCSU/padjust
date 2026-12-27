@@ -43,11 +43,16 @@ impl BigUint {
     }
 
     #[inline]
-    pub(crate) fn from_limbs(mut limbs: Vec<u64>) -> Self {
+    fn from_limbs(mut limbs: Vec<u64>) -> Self {
         while limbs.last() == Some(&0) {
             limbs.pop();
         }
         Self { limbs }
+    }
+
+    #[inline]
+    pub(crate) fn from_le_limbs(limbs: &[u64]) -> Self {
+        Self::from_limbs(limbs.to_vec())
     }
 
     #[inline]
@@ -56,8 +61,47 @@ impl BigUint {
     }
 
     #[inline]
-    pub(crate) fn limbs(&self) -> &[u64] {
-        &self.limbs
+    pub(crate) fn low_u64(&self) -> u64 {
+        self.limbs.first().copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn to_u64(&self) -> Option<u64> {
+        match self.limbs.as_slice() {
+            [] => Some(0),
+            &[v] => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Compares the discarded low `shift` bits (`shift > 0`) against `2^(shift - 1)`,
+    /// returning `(any_discarded_bit_nonzero, ordering_vs_half)`.
+    pub(crate) fn cmp_low_bits_half(&self, shift: usize) -> (bool, Ordering) {
+        debug_assert!(shift > 0, "shift must be positive");
+        let half_bit = shift - 1;
+        let half_word = half_bit / 64;
+        let half_in_word = half_bit % 64;
+        let bit_at_half = self
+            .limbs
+            .get(half_word)
+            .is_some_and(|&w| ((w >> half_in_word) & 1) != 0);
+        let lower_in_word = self
+            .limbs
+            .get(half_word)
+            .is_some_and(|&w| (w & ((1_u64 << half_in_word) - 1)) != 0);
+        let lower_nonzero = lower_in_word
+            || self.limbs[..half_word.min(self.limbs.len())]
+                .iter()
+                .any(|&w| w != 0);
+        let rem_nonzero = bit_at_half || lower_nonzero;
+        let cmp_half = if !bit_at_half {
+            Ordering::Less
+        } else if lower_nonzero {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        };
+        (rem_nonzero, cmp_half)
     }
 
     #[inline]
@@ -182,15 +226,12 @@ impl BigUint {
         Self { limbs: out }
     }
 
-    pub(crate) fn mul(&self, rhs: &Self) -> Self {
-        if self.is_zero() || rhs.is_zero() {
-            return Self::zero();
-        }
-        let mut out = vec![0_u64; self.limbs.len() + rhs.limbs.len()];
-        for (i, &a) in self.limbs.iter().enumerate() {
+    fn mul_limbs(left: &[u64], right: &[u64]) -> Vec<u64> {
+        let mut out = vec![0_u64; left.len() + right.len()];
+        for (i, &a) in left.iter().enumerate() {
             let mut carry = 0_u128;
             let a128 = u128::from(a);
-            for (j, &b) in rhs.limbs.iter().enumerate() {
+            for (j, &b) in right.iter().enumerate() {
                 let sum = a128 * u128::from(b) + u128::from(out[i + j]) + carry;
                 #[expect(clippy::cast_possible_truncation, reason = "extract low 64 bits")]
                 {
@@ -200,10 +241,31 @@ impl BigUint {
             }
             #[expect(clippy::cast_possible_truncation, reason = "carry fits in u64")]
             {
-                out[i + rhs.limbs.len()] = carry as u64;
+                out[i + right.len()] = carry as u64;
             }
         }
-        Self::from_limbs(out)
+        out
+    }
+
+    pub(crate) fn mul(&self, rhs: &Self) -> Self {
+        if self.is_zero() || rhs.is_zero() {
+            return Self::zero();
+        }
+        Self::from_limbs(Self::mul_limbs(&self.limbs, &rhs.limbs))
+    }
+
+    /// Fixed-point truncated product `floor((self * rhs) / 2^(64 * words))`,
+    /// returning the high limbs and whether any discarded low bit was nonzero.
+    pub(crate) fn mul_fixed_trunc(&self, rhs: &Self, words: usize) -> (Self, bool) {
+        if self.is_zero() || rhs.is_zero() {
+            return (Self::zero(), false);
+        }
+        let prod = Self::mul_limbs(&self.limbs, &rhs.limbs);
+        if prod.len() <= words {
+            return (Self::zero(), true);
+        }
+        let truncated = prod[..words].iter().any(|&w| w != 0);
+        (Self::from_limbs(prod[words..].to_vec()), truncated)
     }
 
     pub(crate) fn div_rem_u64(&self, rhs: u64) -> (Self, u64) {
@@ -353,6 +415,45 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn biguint_encapsulated_helpers_match_exact_semantics() {
+        assert_eq!(BigUint::zero().low_u64(), 0);
+        assert_eq!(BigUint::zero().to_u64(), Some(0));
+        assert_eq!(BigUint::from_u64(42).to_u64(), Some(42));
+        let big = BigUint::from_u128((1_u128 << 64) + 7);
+        assert_eq!(big.low_u64(), 7);
+        assert_eq!(big.to_u64(), None);
+
+        // `cmp_low_bits_half`: exact half, below half, above half across word boundary.
+        let exact_half = BigUint::from_u64(1).shl_bits(64);
+        assert_eq!(exact_half.cmp_low_bits_half(65), (true, Ordering::Equal));
+        assert_eq!(
+            exact_half.add(&BigUint::from_u64(1)).cmp_low_bits_half(65),
+            (true, Ordering::Greater)
+        );
+        assert_eq!(
+            exact_half.sub(&BigUint::from_u64(1)).cmp_low_bits_half(65),
+            (true, Ordering::Less)
+        );
+        assert_eq!(
+            BigUint::zero().cmp_low_bits_half(65),
+            (false, Ordering::Less)
+        );
+
+        // `mul_fixed_trunc` matches `(a * b) >> (64 * words)` and exact remainder check.
+        let a = BigUint::from_u128((3_u128 << 64) + 5);
+        let b = BigUint::from_u128((7_u128 << 64) + 11);
+        let full = a.mul(&b);
+        let (hi, trunc) = a.mul_fixed_trunc(&b, 1);
+        assert_eq!(hi, full.shr_bits(64));
+        assert!(trunc);
+        let exact_a = BigUint::from_u64(3).shl_bits(64);
+        let exact_b = BigUint::from_u64(7);
+        let (hi2, trunc2) = exact_a.mul_fixed_trunc(&exact_b, 1);
+        assert_eq!(hi2, BigUint::from_u64(21));
+        assert!(!trunc2);
+    }
 
     #[test]
     fn biguint_div_rem_handles_knuth_edge_cases() {

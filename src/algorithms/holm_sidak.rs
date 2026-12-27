@@ -1,14 +1,15 @@
+use crate::numeric::RoundTarget;
 use crate::utils::{apply_sorted_iter, apply_sorted_slice};
 use crate::{Error, Float};
 
-use super::max_non_nan;
+use super::scan::max_non_nan;
 use super::sidak::sidak_scale;
 
 pub(crate) fn holm_sidak_slice<T: Float>(
     p: &mut [T],
     explicit_n: Option<usize>,
 ) -> Result<(), Error> {
-    apply_sorted_slice(p, explicit_n, holm_sidak_impl)
+    apply_sorted_slice(p, explicit_n, holm_sidak_impl::<T::Round>)
 }
 
 pub(crate) fn holm_sidak<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
@@ -16,10 +17,10 @@ where
     T: Float + 'a,
     I: Iterator<Item = &'a mut T>,
 {
-    apply_sorted_iter(iter, explicit_n, holm_sidak_impl)
+    apply_sorted_iter(iter, explicit_n, holm_sidak_impl::<T::Round>)
 }
 
-fn holm_sidak_impl(sorted: &mut [f64], n: usize) {
+fn holm_sidak_impl<R: RoundTarget>(sorted: &mut [f64], n: usize) {
     if n <= 1 || sorted.last().is_none_or(|&s| s == 0.0) {
         return;
     }
@@ -29,7 +30,7 @@ fn holm_sidak_impl(sorted: &mut [f64], n: usize) {
         if running_max < 1.0 {
             let p = *slot;
             let exp = n - step;
-            running_max = max_non_nan(running_max, sidak_scale(p, exp));
+            running_max = max_non_nan(running_max, sidak_scale::<R>(p, exp));
         }
         *slot = running_max;
     }

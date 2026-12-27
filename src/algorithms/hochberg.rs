@@ -1,14 +1,17 @@
-use crate::exact::{TieBreak, round_mul_usize};
+use crate::numeric::RoundTarget;
+use crate::numeric::exact::round_mul_usize;
+use crate::numeric::scale::mul_usize_exact;
+use crate::numeric::subnormal::prefix_len as subnormal_prefix_len;
 use crate::utils::{apply_sorted_iter, apply_sorted_slice};
 use crate::{Error, Float};
 
-use super::{is_large_usize, min_non_nan, mul_usize_exact, subnormal_prefix_len};
+use super::scan::min_non_nan;
 
 pub(crate) fn hochberg_slice<T: Float>(
     p: &mut [T],
     explicit_n: Option<usize>,
 ) -> Result<(), Error> {
-    apply_sorted_slice(p, explicit_n, hochberg_sorted)
+    apply_sorted_slice(p, explicit_n, hochberg_sorted::<T::Round>)
 }
 
 pub(crate) fn hochberg<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
@@ -16,21 +19,21 @@ where
     T: Float + 'a,
     I: Iterator<Item = &'a mut T>,
 {
-    apply_sorted_iter(iter, explicit_n, hochberg_sorted)
+    apply_sorted_iter(iter, explicit_n, hochberg_sorted::<T::Round>)
 }
 
-fn hochberg_sorted(sorted: &mut [f64], n: usize) {
+pub(super) fn hochberg_sorted<R: RoundTarget>(sorted: &mut [f64], n: usize) {
     if sorted.last().is_none_or(|&s| s == 0.0) {
         return;
     }
-    if is_large_usize(n) {
-        hochberg_impl::<true>(sorted, n);
+    if R::is_large_mul_usize(n) {
+        hochberg_impl::<true, R>(sorted, n);
     } else {
-        hochberg_impl::<false>(sorted, n);
+        hochberg_impl::<false, R>(sorted, n);
     }
 }
 
-pub(super) fn hochberg_impl<const LARGE: bool>(sorted: &mut [f64], n: usize) {
+fn hochberg_impl<const LARGE: bool, R: RoundTarget>(sorted: &mut [f64], n: usize) {
     let lp = sorted.len();
     let base = n - lp + 1;
     let sub_end = subnormal_prefix_len(sorted);
@@ -39,22 +42,25 @@ pub(super) fn hochberg_impl<const LARGE: bool>(sorted: &mut [f64], n: usize) {
     // where `factor = (n - lp + 1) + step` grows toward `n` as rank decreases.
     for (step, slot) in sorted[sub_end..].iter_mut().rev().enumerate() {
         if running_min > 0.0_f64 {
-            let p = *slot;
-            running_min = min_non_nan(running_min, mul_usize_exact::<LARGE>(p, base + step));
+            running_min = min_non_nan(running_min, mul_usize_exact::<LARGE, R>(*slot, base + step));
         }
         *slot = running_min;
     }
     if sub_end > 0 {
-        hochberg_subnormal_prefix(&mut sorted[..sub_end], n - sub_end + 1, running_min);
+        hochberg_subnormal_prefix::<R>(&mut sorted[..sub_end], n - sub_end + 1, running_min);
     }
 }
 
 #[cold]
-fn hochberg_subnormal_prefix(sorted: &mut [f64], base: usize, mut running_min: f64) {
+#[inline(never)]
+fn hochberg_subnormal_prefix<R: RoundTarget>(
+    sorted: &mut [f64],
+    base: usize,
+    mut running_min: f64,
+) {
     for (step, slot) in sorted.iter_mut().rev().enumerate() {
         if running_min > 0.0_f64 {
-            let p = *slot;
-            let scaled = round_mul_usize(p, base + step, TieBreak::ToEven);
+            let scaled = round_mul_usize(*slot, base + step, R::TIE);
             running_min = min_non_nan(running_min, scaled);
         }
         *slot = running_min;

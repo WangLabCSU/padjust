@@ -1,30 +1,33 @@
+use crate::numeric::RoundTarget;
+use crate::numeric::scale::{mul_usize_exact, usize_to_f64};
 use crate::utils::{apply_unsorted_iter, apply_unsorted_slice};
 use crate::{Error, Float};
 
-use super::{clamp_one, is_large_usize, mul_usize_exact};
+use super::scan::clamp_one;
 
 pub(crate) fn bonferroni<T: Float>(p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
     #[cold]
+    #[inline(never)]
     fn bonferroni_slice_large<T: Float>(p: &mut [T], n: usize, n_non_nan: usize) {
         if n_non_nan == p.len() {
             for x in p {
-                *x = T::from_f64(clamp_one(mul_usize_exact::<true>((*x).into(), n)));
+                *x = T::from_f64(clamp_one(mul_usize_exact::<true, T::Round>((*x).into(), n)));
             }
         } else {
             for x in p {
                 if !x.is_nan() {
-                    *x = T::from_f64(clamp_one(mul_usize_exact::<true>((*x).into(), n)));
+                    *x = T::from_f64(clamp_one(mul_usize_exact::<true, T::Round>((*x).into(), n)));
                 }
             }
         }
     }
 
     apply_unsorted_slice(p, explicit_n, |p, n, n_non_nan| {
-        if is_large_usize(n) {
+        if T::Round::is_large_mul_usize(n) {
             bonferroni_slice_large(p, n, n_non_nan);
             return;
         }
-        let count = super::usize_to_f64::<false>(n);
+        let count = usize_to_f64::<false>(n);
         if n_non_nan == p.len() {
             for x in p {
                 *x = T::from_f64(clamp_one((*x).into() * count));
@@ -45,17 +48,21 @@ where
     I: Iterator<Item = &'a mut T>,
 {
     #[cold]
+    #[inline(never)]
     fn bonferroni_iter_large<T: Float>(slots: &mut [&mut T], n: usize) {
         for slot in slots {
-            **slot = T::from_f64(clamp_one(mul_usize_exact::<true>((**slot).into(), n)));
+            **slot = T::from_f64(clamp_one(mul_usize_exact::<true, T::Round>(
+                (**slot).into(),
+                n,
+            )));
         }
     }
 
     apply_unsorted_iter(iter, explicit_n, |slots, n| {
-        if is_large_usize(n) {
+        if T::Round::is_large_mul_usize(n) {
             bonferroni_iter_large(slots, n);
         } else {
-            let count = super::usize_to_f64::<false>(n);
+            let count = usize_to_f64::<false>(n);
             for slot in slots {
                 **slot = T::from_f64(clamp_one((**slot).into() * count));
             }

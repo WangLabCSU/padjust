@@ -1,8 +1,9 @@
 # padjust
 
 `padjust` is a Rust library for multiple testing correction that computes
-**correctly rounded `f64` adjusted p-values (IEEE 754 round-to-nearest-even,
-≤ 0.5 ULP)** across all supported methods while maintaining high performance.
+**correctly rounded IEEE 754 adjusted p-values (round-to-nearest-even,
+≤ 0.5 ULP)** for both `f64` and `f32` across all supported methods while
+maintaining high performance.
 
 All methods work in place on slices or iterators of mutable references.
 On slices, `Bonferroni`, `Sidak`, and `None` need no heap allocation on the
@@ -27,9 +28,9 @@ fast path.
 
 ## Precision
 
-Every method guarantees **correctly rounded `f64` output** (IEEE 754
-round-to-nearest-even, ≤ 0.5 ULP) over all finite `f64` inputs in `[0.0, 1.0]`
-(both normal and subnormal):
+Every method guarantees **correctly rounded IEEE 754 output** (round-to-nearest-even,
+≤ 0.5 ULP) over all finite inputs in `[0.0, 1.0]` (both normal and subnormal,
+for both `f64` and `f32`):
 
 - **Error-bounded fast paths**: normal inputs use certified double-double
   (`TwoFloat`), Taylor, and table-driven Ziv enclosures with rigorous error
@@ -43,8 +44,10 @@ round-to-nearest-even, ≤ 0.5 ULP) over all finite `f64` inputs in `[0.0, 1.0]`
   smoothing spline weights matching Bioconductor `qvalue` are treated as exact
   `f64` constants, and all subsequent arithmetic (including bootstrap MSE
   comparisons and smoother evaluation) is exact.
-- **`f32` inputs**: computed to the correctly rounded `f64` value (preserving
-  counts $n > 2^{24}$) and rounded to `f32` on write-back.
+- **`f32` inputs**: computed using **round-to-odd `f64` (`RTO_f64`)**
+  intermediates (Boldo & Melquiond, 2008) so the final write-back to `f32` is
+  strictly single-rounded (≤ 0.5 ULP in `f32`, zero double rounding, preserving
+  counts $n > 2^{24}$).
 
 ## Usage
 

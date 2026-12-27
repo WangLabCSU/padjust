@@ -1,17 +1,12 @@
 use alloc::vec;
+use alloc::vec::Vec;
 
-use crate::big_uint::BigUint;
-use crate::exact::{TieBreak, decompose_pos, round_big_ratio};
-use crate::fma::fma;
-use crate::two_float::TwoFloat;
-use crate::utils::{apply_sorted_iter, apply_sorted_slice};
-use crate::{Error, Float};
-
-use super::{
-    clamp_one, is_large_usize, lift_subnormal, lifted_upper_bound, min_non_nan,
-    scale_two_float_by_f64_ziv, scale_two_float_by_f64_ziv_lifted, scale_two_float_ziv,
-    subnormal_prefix_len, upper_bound, usize_to_f64,
-};
+use crate::algorithms::scan::clamp_one;
+use crate::numeric::exact::round_big_ratio;
+use crate::numeric::fma::fma;
+use crate::numeric::rounding::decompose_pos;
+use crate::numeric::scale::{is_large_usize, usize_to_f64};
+use crate::numeric::{BigUint, RoundTarget, TwoFloat};
 
 const DIRECT_SUM_LIMIT: usize = 64;
 
@@ -29,37 +24,70 @@ const GAMMA_640: [u64; 10] = [
     0x93c4_67e3_7db0_c7a4_u64,
 ];
 
-pub(crate) fn benjamini_yekutieli_slice<T: Float>(
-    p: &mut [T],
-    explicit_n: Option<usize>,
-) -> Result<(), Error> {
-    apply_sorted_slice(p, explicit_n, benjamini_yekutieli_impl)
+/// Precomputed harmonic scaling context `n * H_n` with its Ziv error margin
+/// and exact fallback evaluator.
+pub(super) struct Harmonic {
+    n: usize,
+    scale: TwoFloat,
+    margin_factor: f64,
 }
 
-pub(crate) fn benjamini_yekutieli<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
-where
-    T: Float + 'a,
-    I: Iterator<Item = &'a mut T>,
-{
-    apply_sorted_iter(iter, explicit_n, benjamini_yekutieli_impl)
-}
+impl Harmonic {
+    pub(super) fn new(n: usize) -> Self {
+        if n <= DIRECT_SUM_LIMIT {
+            Self {
+                n,
+                scale: SMALL_SCALE_TF[n],
+                margin_factor: 64.0,
+            }
+        } else {
+            let scale = if is_large_usize(n) {
+                harmonic_asymptotic(n) * TwoFloat::from(n)
+            } else {
+                harmonic_asymptotic(n) * usize_to_f64::<false>(n)
+            };
+            // `scale` has relative error < 2^-101; margin `128 * EPSILON^2 = 2^-97`
+            // strictly encloses both approximation and rounding error.
+            Self {
+                n,
+                scale,
+                margin_factor: 128.0,
+            }
+        }
+    }
 
-fn benjamini_yekutieli_impl(sorted: &mut [f64], n: usize) {
+    #[inline]
+    pub(super) fn scale(&self) -> TwoFloat {
+        self.scale
+    }
+
+    #[inline]
+    pub(super) fn margin_factor(&self) -> f64 {
+        self.margin_factor
+    }
+
     #[cold]
-    fn by_large_rank_cold(sorted: &mut [f64], n: usize) {
-        by_large_n::<true>(sorted, n);
+    #[inline(never)]
+    pub(super) fn exact<R: RoundTarget>(&self, p: f64, rank: usize) -> f64 {
+        if self.n <= DIRECT_SUM_LIMIT {
+            let (num, den) = SMALL_SCALE[self.n];
+            by_small_exact::<R>(p, num, den, rank)
+        } else {
+            by_large_exact_ziv::<R>(p, self.n, rank)
+        }
     }
+}
 
-    if sorted.last().is_none_or(|&s| s == 0.0) {
-        return;
+#[cold]
+#[inline(never)]
+fn by_small_exact<R: RoundTarget>(p: f64, num: u128, den: u128, rank: usize) -> f64 {
+    if p == 0.0 {
+        return p;
     }
-    if n <= DIRECT_SUM_LIMIT {
-        by_small_n(sorted, n);
-    } else if is_large_usize(sorted.len()) {
-        by_large_rank_cold(sorted, n);
-    } else {
-        by_large_n::<false>(sorted, n);
-    }
+    let (m, e) = decompose_pos(p);
+    let num_big = BigUint::from_u128(num).mul_u64(m);
+    let den_big = BigUint::from_u128(den).mul_u64(rank as u64);
+    clamp_one(round_big_ratio(&num_big, &den_big, e, R::TIE))
 }
 
 /// Exact reduced rational `(num, den)` for `n * H_n` (`1 <= n <= 64`).
@@ -116,123 +144,6 @@ const SMALL_SCALE_TF: [TwoFloat; DIRECT_SUM_LIMIT + 1] = {
     out
 };
 
-fn small_scale_ratio(n: usize) -> (u128, u128) {
-    SMALL_SCALE[n]
-}
-
-#[inline(never)]
-fn by_small_n(sorted: &mut [f64], n: usize) {
-    let scale = SMALL_SCALE_TF[n];
-    let scale_hi = scale.hi();
-    let lp = sorted.len();
-    let mut running_min = 1.0_f64;
-    let mut bound = upper_bound(running_min);
-
-    for (step, slot) in sorted.iter_mut().rev().enumerate() {
-        if running_min > 0.0_f64 {
-            let rank = lp - step;
-            let p = *slot;
-            let rank_f64 = usize_to_f64::<false>(rank);
-            if p * scale_hi <= bound * rank_f64 {
-                let candidate = scale_two_float_by_f64_ziv(p, scale, rank_f64, 64.0)
-                    .unwrap_or_else(|| {
-                        let (num, den) = small_scale_ratio(n);
-                        by_small_exact(p, num, den, rank)
-                    });
-                running_min = min_non_nan(running_min, clamp_one(candidate));
-                bound = upper_bound(running_min);
-            }
-        }
-        *slot = running_min;
-    }
-}
-
-#[cold]
-fn by_small_exact(p: f64, num: u128, den: u128, rank: usize) -> f64 {
-    if p == 0.0 {
-        return p;
-    }
-    let (m, e) = decompose_pos(p);
-    let num_big = BigUint::from_u128(num).mul_u64(m);
-    let den_big = BigUint::from_u128(den).mul_u64(rank as u64);
-    clamp_one(round_big_ratio(&num_big, &den_big, e, TieBreak::ToEven))
-}
-
-#[inline(never)]
-fn by_large_n<const LARGE_RANK: bool>(sorted: &mut [f64], n: usize) {
-    let scale = if is_large_usize(n) {
-        harmonic_asymptotic(n) * TwoFloat::from(n)
-    } else {
-        harmonic_asymptotic(n) * usize_to_f64::<false>(n)
-    };
-    let scale_hi = scale.hi();
-    let lp = sorted.len();
-    let sub_end = subnormal_prefix_len(sorted);
-    let mut running_min = 1.0_f64;
-    let mut bound = upper_bound(running_min);
-
-    for (step, slot) in sorted[sub_end..].iter_mut().rev().enumerate() {
-        if running_min > 0.0_f64 {
-            let rank = lp - step;
-            let p = *slot;
-            let rank_f64 = usize_to_f64::<LARGE_RANK>(rank);
-            if p * scale_hi <= bound * rank_f64 {
-                // `scale` has relative error < 2^-101; margin `128 * EPSILON^2 = 2^-97`
-                // strictly encloses both approximation and rounding error.
-                let approx = if LARGE_RANK {
-                    scale_two_float_ziv(p, scale, TwoFloat::from(rank), 128.0)
-                } else {
-                    scale_two_float_by_f64_ziv(p, scale, rank_f64, 128.0)
-                };
-                let candidate = approx.unwrap_or_else(|| by_large_exact_ziv(p, n, rank));
-                running_min = min_non_nan(running_min, clamp_one(candidate));
-                bound = upper_bound(running_min);
-            }
-        }
-        *slot = running_min;
-    }
-    if sub_end > 0 {
-        by_large_subnormal_prefix::<LARGE_RANK>(&mut sorted[..sub_end], n, scale, running_min);
-    }
-}
-
-#[cold]
-fn by_large_subnormal_prefix<const LARGE_RANK: bool>(
-    sorted: &mut [f64],
-    n: usize,
-    scale: TwoFloat,
-    mut running_min: f64,
-) {
-    let scale_hi = scale.hi();
-    let mut bound_lifted = lifted_upper_bound(running_min);
-    let len = sorted.len();
-
-    for (step, slot) in sorted.iter_mut().rev().enumerate() {
-        if running_min > 0.0_f64 {
-            let rank = len - step;
-            let p = *slot;
-            if p == 0.0 {
-                running_min = p;
-                bound_lifted = 0.0;
-            } else {
-                let p_lifted = lift_subnormal(p);
-                let rank_f64 = usize_to_f64::<LARGE_RANK>(rank);
-                if p_lifted * scale_hi <= bound_lifted * rank_f64 {
-                    let approx = if LARGE_RANK {
-                        scale_two_float_ziv(p, scale, TwoFloat::from(rank), 128.0)
-                    } else {
-                        scale_two_float_by_f64_ziv_lifted(p_lifted, scale, rank_f64, 128.0)
-                    };
-                    let candidate = approx.unwrap_or_else(|| by_large_exact_ziv(p, n, rank));
-                    running_min = min_non_nan(running_min, clamp_one(candidate));
-                    bound_lifted = lifted_upper_bound(running_min);
-                }
-            }
-        }
-        *slot = running_min;
-    }
-}
-
 /// Fast ~106-bit Euler–Maclaurin approximation of `H_n` for `n > 64`,
 /// keeping terms through `1 / n^16` (relative error `< 2^-103`).
 fn harmonic_asymptotic(n: usize) -> TwoFloat {
@@ -241,13 +152,8 @@ fn harmonic_asymptotic(n: usize) -> TwoFloat {
     const INV_120: TwoFloat = TwoFloat::new_div(1.0, 120.0);
     const NEG_INV_252: TwoFloat = TwoFloat::new_div(-1.0, 252.0);
 
-    let (x, inv) = if is_large_usize(n) {
-        let x = TwoFloat::from(n);
-        (x, TwoFloat::ONE / x)
-    } else {
-        let xf = usize_to_f64::<false>(n);
-        (TwoFloat::from(xf), TwoFloat::new_div_with_fma(1.0, xf))
-    };
+    let x = TwoFloat::from(n);
+    let inv = TwoFloat::ONE / x;
     let inv2 = inv * inv;
     let inv4 = inv2 * inv2;
     let inv6 = inv4 * inv2;
@@ -277,10 +183,11 @@ fn harmonic_asymptotic(n: usize) -> TwoFloat {
 ///
 /// For `n >= 65`, the odd part of `denom(H_n)` strictly exceeds `n * 2^53`, so
 /// `(p * n * H_n) / rank` is never a dyadic rational (and never an exact `f64`
-/// midpoint). Increasing precision until the rigorous enclosure `[lo, hi]`
-/// collapses to one `f64` is therefore guaranteed to terminate.
+/// or `f32` midpoint). Increasing precision until the rigorous enclosure
+/// `[lo, hi]` collapses to one target float is therefore guaranteed to terminate.
 #[cold]
-fn by_large_exact_ziv(p: f64, n: usize, rank: usize) -> f64 {
+#[inline(never)]
+fn by_large_exact_ziv<R: RoundTarget>(p: f64, n: usize, rank: usize) -> f64 {
     if p == 0.0 {
         return p;
     }
@@ -297,10 +204,10 @@ fn by_large_exact_ziv(p: f64, n: usize, rank: usize) -> f64 {
             reason = "frac_bits fits easily in i32"
         )]
         let exp = e - (frac_bits as i32);
-        let lo = round_big_ratio(&num_factor.mul(&h_lo), &den, exp, TieBreak::ToEven).min(1.0);
-        let hi = round_big_ratio(&num_factor.mul(&h_hi), &den, exp, TieBreak::ToEven).min(1.0);
-        if lo.to_bits() == hi.to_bits() {
-            return lo;
+        let lo = round_big_ratio(&num_factor.mul(&h_lo), &den, exp, R::TIE).min(1.0);
+        let hi = round_big_ratio(&num_factor.mul(&h_hi), &den, exp, R::TIE).min(1.0);
+        if let Some(val) = R::ziv_accept(lo, hi) {
+            return val;
         }
         prec_bits *= 2;
     }
@@ -311,7 +218,7 @@ fn by_large_exact_ziv(p: f64, n: usize, rank: usize) -> f64 {
 fn harmonic_interval(n: usize, prec_bits: usize) -> (BigUint, BigUint, usize) {
     let frac_bits = prec_bits + 64;
     // Choose shift target `target >= 0.12 * (frac_bits + 16)` so the minimum
-    // Euler–Maclaurin term `~ e^(-2*pi*target) < 2^-(frac_bits + 16)`.
+    // Euler–Maclaurin term `~ sqrt(1 / target) * e^(-2*pi*target) < 2^-(frac_bits + 16)`.
     let min_target = ((frac_bits + 16) * 12).div_ceil(100) as u64;
     let n_u64 = n as u64;
     let target = n_u64.max(min_target);
@@ -332,9 +239,12 @@ fn harmonic_interval(n: usize, prec_bits: usize) -> (BigUint, BigUint, usize) {
     //    `|B_{2m}| / (2m) = T_m / (2^(2m) * (2^(2m) - 1))`.
     //    The alternating remainder is strictly bounded by the first omitted term.
     let target_bits = (u64::BITS - target.leading_zeros()) as usize;
-    let m_cap = (frac_bits / (2 * target_bits.saturating_sub(2).max(1)) + 24)
-        .min(frac_bits / 2)
-        .max(16);
+    let m_cap = match usize::try_from(target) {
+        // Reach past the turning point `m ~ pi * target` when `target` is small.
+        Ok(t) if t <= frac_bits => (t * 32 / 10 + 8).min(frac_bits / 2),
+        _ => (frac_bits / (2 * target_bits.saturating_sub(2).max(1)) + 24).min(frac_bits / 2),
+    }
+    .max(16);
     let tangent = tangent_numbers(m_cap);
     let target_sq = BigUint::from_u128(u128::from(target) * u128::from(target));
     let mut target_pow = target_sq.clone();
@@ -352,14 +262,11 @@ fn harmonic_interval(n: usize, prec_bits: usize) -> (BigUint, BigUint, usize) {
         if term.is_zero() || prev_term.as_ref().is_some_and(|p| term >= *p) {
             // Remainder is strictly bounded by `term + 1` ULPs of `2^-frac_bits`.
             let rem_bound = term.add(&BigUint::from_u64(1));
-            err += u128::from(rem_bound.limbs().first().copied().unwrap_or(0));
-            // If `rem_bound` exceeds `u64`, add directly to the final bounds below.
-            let extra = if rem_bound.limbs().len() > 1 {
-                rem_bound
+            let err_big = if let Some(rem_u64) = rem_bound.to_u64() {
+                BigUint::from_u128(err + u128::from(rem_u64))
             } else {
-                BigUint::zero()
+                BigUint::from_u128(err).add(&rem_bound)
             };
-            let err_big = BigUint::from_u128(err).add(&extra);
             return finish_shifted_harmonic(val, err_big, n_u64, target, frac_bits);
         }
 
@@ -408,7 +315,7 @@ fn finish_shifted_harmonic(
 }
 
 /// Computes exact tangent numbers `T_1, ..., T_m_max` via Knuth–Buckholtz (1967).
-fn tangent_numbers(m_max: usize) -> alloc::vec::Vec<BigUint> {
+fn tangent_numbers(m_max: usize) -> Vec<BigUint> {
     let mut t = vec![BigUint::zero(); m_max + 1];
     t[1] = BigUint::from_u64(1);
     for k in 2..=m_max {
@@ -479,7 +386,7 @@ fn ln_u64_fixed(n: u64, frac_bits: usize) -> (BigUint, u64) {
 /// Computes `gamma * 2^frac_bits` with rigorous error bound in ULPs of `2^-frac_bits`.
 fn gamma_fixed(frac_bits: usize) -> (BigUint, u64) {
     if frac_bits <= 640 {
-        let g = BigUint::from_limbs(GAMMA_640.to_vec()).shr_bits(640 - frac_bits);
+        let g = BigUint::from_le_limbs(&GAMMA_640).shr_bits(640 - frac_bits);
         return (g, 2);
     }
     gamma_brent_mcmillan(frac_bits)
@@ -523,26 +430,10 @@ fn gamma_brent_mcmillan(frac_bits: usize) -> (BigUint, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn by_applies_harmonic_scaled_reverse_cummin() {
-        let mut p = [0.015_f64, 0.09, 0.09, 0.6];
-        benjamini_yekutieli(p.iter_mut(), None).expect("valid p-values");
-        let want = [0.125, 0.25, 0.25, 1.0];
-        for (g, w) in p.iter().zip(want) {
-            assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
-        }
-    }
-
-    #[test]
-    fn by_matches_expected_values_at_n_1000() {
-        let mut large = [1e-5_f64, 1e-4, 1e-3];
-        benjamini_yekutieli(large.iter_mut(), Some(1000)).expect("valid p-values");
-        let want_large: [f64; 3] = [0.074_854_708_605_503_46, 0.374_273_543_027_517_25, 1.0];
-        for (g, w) in large.iter().zip(want_large) {
-            assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
-        }
-    }
+    use crate::numeric::RoundF64;
+    use crate::numeric::exact::round_fixed_point;
+    use crate::numeric::rounding::TieBreak;
+    use crate::numeric::scale::scale_two_float_ziv;
 
     #[test]
     fn harmonic_asymptotic_matches_high_precision_values() {
@@ -566,7 +457,7 @@ mod tests {
     #[test]
     fn harmonic_interval_matches_exact_small_ratio_at_boundary() {
         // Check `harmonic_interval` at n = 64 (requiring shift when prec > 512) and n = 65.
-        let (num64, den64) = small_scale_ratio(64);
+        let (num64, den64) = SMALL_SCALE[64];
         let exact_h64 = round_big_ratio(
             &BigUint::from_u128(num64),
             &BigUint::from_u128(den64).mul_u64(64),
@@ -575,8 +466,8 @@ mod tests {
         );
         for prec in [256, 600] {
             let (lo, hi, frac) = harmonic_interval(64, prec);
-            let lo_f = crate::exact::round_fixed_point(&lo, frac, TieBreak::ToEven);
-            let hi_f = crate::exact::round_fixed_point(&hi, frac, TieBreak::ToEven);
+            let lo_f = round_fixed_point(&lo, frac, TieBreak::ToEven);
+            let hi_f = round_fixed_point(&hi, frac, TieBreak::ToEven);
             assert_eq!(lo_f.to_bits(), exact_h64.to_bits(), "prec={prec}");
             assert_eq!(hi_f.to_bits(), exact_h64.to_bits(), "prec={prec}");
         }
@@ -585,7 +476,7 @@ mod tests {
     #[test]
     fn brent_mcmillan_matches_precomputed_gamma_640() {
         let (computed, err) = gamma_brent_mcmillan(640);
-        let table = BigUint::from_limbs(GAMMA_640.to_vec());
+        let table = BigUint::from_le_limbs(&GAMMA_640);
         let diff = if computed >= table {
             computed.sub(&table)
         } else {
@@ -602,8 +493,8 @@ mod tests {
             (1000, 1e-5, 1),
             (15_024, 1e-6, 7),
         ] {
-            let got = by_large_exact_ziv(p, n, rank);
-            let fast = scale_two_float_ziv(
+            let got = by_large_exact_ziv::<RoundF64>(p, n, rank);
+            let fast = scale_two_float_ziv::<RoundF64>(
                 p,
                 harmonic_asymptotic(n) * TwoFloat::from(n),
                 TwoFloat::from(rank as f64),
@@ -613,52 +504,5 @@ mod tests {
             .min(1.0);
             assert_eq!(got.to_bits(), fast.to_bits());
         }
-    }
-
-    #[test]
-    fn by_preserves_negative_zero() {
-        let mut values = [-0.0_f64];
-        benjamini_yekutieli(values.iter_mut(), Some(65)).expect("valid p-value");
-        assert!(values[0].is_sign_negative());
-    }
-
-    #[test]
-    fn by_scales_subnormal_values() {
-        let mut p = [f64::from_bits(3885); 2];
-        benjamini_yekutieli(p.iter_mut(), Some(66)).expect("valid p-values");
-        assert_eq!(p.map(f64::to_bits), [612_105; 2]);
-    }
-
-    #[test]
-    fn by_preserves_f32_precision_for_large_n() {
-        let mut p = [2.7e-11_f32];
-        benjamini_yekutieli(p.iter_mut(), Some(100_000_000)).expect("valid f32");
-        assert_eq!(p[0].to_bits(), 0.051_294_32_f32.to_bits());
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn by_keeps_the_full_count_in_the_harmonic_number_and_scale() {
-        let n = (1_usize << f64::MANTISSA_DIGITS) + 89;
-        let mut p = [1.487_675_593_060_804_9e-19_f64];
-        benjamini_yekutieli(p.iter_mut(), Some(n)).expect("valid p-value");
-        assert_eq!(p[0].to_bits(), 0.05_f64.to_bits() + 1);
-
-        let exact_limit = 1_usize << f64::MANTISSA_DIGITS;
-        let mut boundary = [1.812_570_777_704_738e-19_f64];
-        benjamini_yekutieli(boundary.iter_mut(), Some(exact_limit)).expect("valid p-value");
-        assert_eq!(
-            boundary[0].to_bits(),
-            0.060_919_557_535_237_305_f64.to_bits()
-        );
-    }
-
-    #[test]
-    fn by_handles_usize_max_in_constant_time() {
-        let inv_n = 1.0 / (usize::MAX as f64);
-        let mut extreme = [0.01 * inv_n, inv_n];
-        benjamini_yekutieli(extreme.iter_mut(), Some(usize::MAX)).expect("valid p-values");
-        assert!(0.0 < extreme[0] && extreme[0] < 1.0);
-        assert_eq!(extreme[1].to_bits(), 1.0_f64.to_bits());
     }
 }
