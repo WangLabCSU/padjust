@@ -133,7 +133,7 @@ mod tests {
     use super::TwoFloat;
 
     #[test]
-    fn ln_matches_reference_values_and_special_cases() {
+    fn ln_matches_reference_values() {
         const LN_TEN: TwoFloat = TwoFloat::new(10.0, 0.0).ln();
 
         assert_eq!(TwoFloat::from(1.0).ln().hi().to_bits(), 0.0_f64.to_bits());
@@ -143,8 +143,6 @@ mod tests {
         );
         assert_eq!(LN_TEN.hi().to_bits(), core::f64::consts::LN_10.to_bits());
         assert_eq!(LN_TEN, TwoFloat::from(core::hint::black_box(10.0)).ln());
-        // Verify full double-double (~104+ bit) precision near the worst-case
-        // `m ≈ sqrt(2)` and `m ≈ sqrt(2)/2` reduction boundaries.
         for (x, want_hi, want_lo) in [
             (
                 1.4_f64,
@@ -159,19 +157,22 @@ mod tests {
             let rel_err = (got - want).hi().abs() / want_hi.abs();
             assert!(rel_err < 1e-30, "x={x}: rel_err={rel_err:.3e}");
         }
+    }
 
-        // Verify `self.lo` is preserved even right next to `1.0` and on
-        // double-double fractions like `1/3`.
+    #[test]
+    fn ln_preserves_low_bits_near_one_and_for_subnormals() {
         let near_one = TwoFloat::new_add(1.0, 1e-20);
         assert!((near_one.ln().hi() - 1e-20).abs() <= 1e-35);
         let ln_third_plus_three = TwoFloat::new_div(1.0, 3.0).ln() + TwoFloat::from(3.0).ln();
         assert!(ln_third_plus_three.hi().abs() < 1e-30);
 
-        // `ln(2^-1074) = -1074 * ln(2)`.
         let subnormal_ln = TwoFloat::from(f64::from_bits(1)).ln();
         let expected_sub = -1074.0 * TwoFloat::from(2.0).ln();
         assert_eq!(subnormal_ln.hi().to_bits(), expected_sub.hi().to_bits());
+    }
 
+    #[test]
+    fn ln_handles_zero_infinity_and_nan() {
         assert_eq!(
             TwoFloat::from(0.0).ln().hi().to_bits(),
             f64::NEG_INFINITY.to_bits()

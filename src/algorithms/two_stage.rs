@@ -344,15 +344,18 @@ mod tests {
     use super::{two_stage_bh, two_stage_bky};
 
     #[test]
-    fn two_stage_returns_the_smallest_alpha_that_rejects_each_hypothesis() {
+    fn two_stage_bh_returns_smallest_rejecting_alpha() {
         let mut bh = [0.01_f64, 0.4];
-        let mut bky = bh;
         two_stage_bh(bh.iter_mut(), None).expect("valid");
-        two_stage_bky(bky.iter_mut(), None).expect("valid");
-
         for (got, want) in bh.into_iter().zip([0.02, 0.2]) {
             assert!((got - want).abs() <= 1e-15, "BH got {got}, want {want}");
         }
+    }
+
+    #[test]
+    fn two_stage_bky_returns_smallest_rejecting_alpha() {
+        let mut bky = [0.01_f64, 0.4];
+        two_stage_bky(bky.iter_mut(), None).expect("valid");
         for (got, want) in bky.into_iter().zip([1.0 / 49.0, 0.25]) {
             assert!((got - want).abs() <= 1e-15, "BKY got {got}, want {want}");
         }

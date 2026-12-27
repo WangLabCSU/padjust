@@ -466,8 +466,8 @@ mod tests {
     }
 
     #[test]
-    fn harmonic_interval_matches_exact_small_ratio_at_boundary() {
-        // Check `harmonic_interval` at n = 64 (requiring shift when prec > 512) and n = 65.
+    fn harmonic_interval_matches_exact_ratio_at_n_64() {
+        // Check `harmonic_interval` at n = 64 (requiring shift when prec > 512).
         let (num64, den64) = SMALL_SCALE[64];
         let exact_h64 = round_big_ratio(
             &BigUint::from_u128(num64),
@@ -482,9 +482,10 @@ mod tests {
             assert_eq!(lo_f.to_bits(), exact_h64.to_bits(), "prec={prec}");
             assert_eq!(hi_f.to_bits(), exact_h64.to_bits(), "prec={prec}");
         }
+    }
 
-        // Verify interval width remains strictly `<< 2^-prec_bits` at high precision
-        // where a fixed `m_cap` previously truncated the Euler–Maclaurin tail early.
+    #[test]
+    fn harmonic_interval_stays_within_target_width_at_high_precision() {
         let (lo, hi, frac) = harmonic_interval(5000, 2048);
         let width = hi.sub(&lo);
         let max_width = BigUint::from_u64(1).shl_bits(frac - 2048);
@@ -504,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn by_large_exact_ziv_matches_fast_path_and_resolves_midpoints() {
+    fn by_large_exact_ziv_matches_fast_path() {
         for &(n, p, rank) in &[
             (65_usize, 0.001_f64, 1_usize),
             (65, 0.01, 1),

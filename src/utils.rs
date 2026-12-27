@@ -1124,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_sorted_slice_radix_handles_collisions_nans_and_already_sorted() {
+    fn apply_sorted_slice_radix_sorts_top30_collisions_and_skips_nans() {
         // 700 elements (> RADIX_THRESHOLD) with colliding top-30-bit keys and NaNs.
         let base = 0.5_f64.to_bits();
         let mut values: Vec<f64> = (0..700_u64)
@@ -1144,12 +1144,15 @@ mod tests {
             captured = sorted.to_vec();
         })
         .expect("valid slice");
+        assert_eq!(captured.len(), 686);
         for pair in captured.windows(2) {
             assert!(pair[0].abs().to_bits() <= pair[1].abs().to_bits());
         }
+    }
 
-        // Already-sorted slice runs in-place with zero reordering.
-        let mut sorted_in = vec![0.0_f64, 0.01, 0.2, 0.5, 1.0];
+    #[test]
+    fn apply_sorted_slice_already_sorted_runs_in_place() {
+        let mut sorted_in = [0.0_f64, 0.01, 0.2, 0.5, 1.0];
         let mut seen = Vec::new();
         apply_sorted_slice(&mut sorted_in, None, |sorted, _| {
             seen = sorted.to_vec();
@@ -1159,51 +1162,39 @@ mod tests {
     }
 
     #[test]
-    fn apply_sorted_slice_few_unique_handles_ties_neg_zero_and_late_overflow() {
-        let methods = [
-            crate::Method::Bonferroni,
-            crate::Method::Sidak,
-            crate::Method::Holm,
-            crate::Method::HolmSidak,
-            crate::Method::Hochberg,
-            crate::Method::Hommel,
-            crate::Method::BH,
-            crate::Method::BY,
-            crate::Method::TwoStageBH,
-            crate::Method::TwoStageBKY,
-            crate::Method::QValue(crate::Pi0::fixed(0.7).expect("valid pi0")),
-            crate::Method::QValue(crate::Pi0::lambda(0.5).expect("valid lambda")),
-            crate::Method::QValue(crate::Pi0::bootstrap()),
-            crate::Method::QValue(crate::Pi0::smoother()),
-            crate::Method::None,
-        ];
-
-        // Test both `-0.0` before `+0.0` and `+0.0` before `-0.0` across lengths
-        // ending with different zero signs, plus all-zero mixed signs.
+    fn apply_sorted_slice_few_unique_matches_iter_with_mixed_zero_signs() {
         let palettes: &[&[f64]] = &[
             &[0.9, 0.01, -0.0, 0.5, 0.0, 0.001, 1.0],
             &[0.9, 0.01, 0.0, 0.5, -0.0, 0.001, 1.0],
             &[0.0, -0.0],
             &[0.9, 0.01, -0.0, 0.5, 0.001, 1.0],
         ];
+        let transform = |sorted: &mut [f64], n: usize| {
+            for (i, slot) in sorted.iter_mut().enumerate() {
+                if *slot != 0.0 {
+                    *slot = ((i + 1) as f64) / (n as f64);
+                }
+            }
+        };
+
         for &palette in palettes {
             for len in [699_usize, 700] {
                 let base: Vec<f64> = (0..len).map(|i| palette[i % palette.len()]).collect();
-                for method in methods {
-                    let mut slice_out = base.clone();
-                    let mut iter_out = base.clone();
-                    method.adjust(&mut slice_out).expect("valid slice");
-                    method.adjust_iter(iter_out.iter_mut()).expect("valid iter");
-                    assert_eq!(
-                        slice_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                        iter_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                        "few-unique slice vs iter mismatch for {} (len={len})",
-                        method.as_str()
-                    );
-                }
+                let mut slice_out = base.clone();
+                let mut iter_out = base.clone();
+                apply_sorted_slice(&mut slice_out, None, transform).expect("valid slice");
+                apply_sorted_iter(iter_out.iter_mut(), None, transform).expect("valid iter");
+                assert_eq!(
+                    slice_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    iter_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "few-unique slice vs iter mismatch (len={len})"
+                );
             }
         }
+    }
 
+    #[test]
+    fn apply_sorted_slice_few_unique_falls_back_to_radix_on_late_overflow() {
         // Pre-probe sees only 2 unique values, but indices 1..50 introduce >32
         // distinct values, forcing mid-scan fallback to radix sort.
         let mut late_overflow = vec![0.5_f64; 1024];

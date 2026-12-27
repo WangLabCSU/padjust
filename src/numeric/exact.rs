@@ -255,10 +255,9 @@ mod tests {
     }
 
     #[test]
-    fn round_to_odd_eliminates_f32_double_rounding() {
+    fn round_u128_pow2_to_odd_breaks_normal_f32_midpoints() {
         // Exact f32 midpoint `0.5 + 2^-25` (even f32 neighbor below = 0.5, odd above = 0.5 + 2^-24).
         let mid_bits = (0.5_f64 + f64::from_bits(((1023 - 25) as u64) << 52)).to_bits();
-        // Exact value stays untouched under ToOdd, steps up under ToOddUp, steps down under ToOddDown.
         let exact_sig = ((1_u128 << 24) + 1) << 31;
         assert_eq!(
             round_u128_pow2(exact_sig, -56, TieBreak::ToOdd).to_bits(),
@@ -272,8 +271,8 @@ mod tests {
             round_u128_pow2(exact_sig, -56, TieBreak::ToOddDown).to_bits(),
             mid_bits - 1
         );
-        // `mid + 2^-56` (within 0.5 ulp_f64 of `mid`): RN_f64 rounds DOWN to `mid`,
-        // while ToOdd rounds UP to `mid + 1`, so `as f32` rounds UP to odd.
+        // `mid + 2^-56` (within 0.5 ulp_f64 of `mid`): ToOdd rounds UP to `mid + 1`,
+        // so `as f32` rounds UP to odd `0x3f00_0001`.
         let above = round_u128_pow2(exact_sig + 1, -56, TieBreak::ToOdd);
         assert_eq!(above.to_bits(), mid_bits + 1);
         #[expect(
@@ -282,8 +281,11 @@ mod tests {
         )]
         let above_f32 = above as f32;
         assert_eq!(above_f32.to_bits(), 0x3f00_0001);
+    }
 
-        // Smallest f32 subnormal midpoint `2^-150`: `2^-150 + 2^-205` must round UP to `f32::from_bits(1)`.
+    #[test]
+    fn round_u128_pow2_to_odd_breaks_subnormal_f32_midpoints() {
+        // Smallest f32 subnormal midpoint `2^-150`: `2^-150 + 2^-205` rounds UP to `f32::from_bits(1)`.
         let sub_above = round_u128_pow2((1_u128 << 55) + 1, -205, TieBreak::ToOdd);
         #[expect(
             clippy::cast_possible_truncation,
@@ -291,6 +293,7 @@ mod tests {
         )]
         let sub_f32 = sub_above as f32;
         assert_eq!(sub_f32.to_bits(), 1);
+
         // `2^-150` exact rounds to even `0.0_f32`.
         let sub_exact = round_u128_pow2(1_u128 << 55, -205, TieBreak::ToOdd);
         #[expect(
@@ -299,8 +302,11 @@ mod tests {
         )]
         let sub_exact_f32 = sub_exact as f32;
         assert_eq!(sub_exact_f32.to_bits(), 0);
+    }
 
-        // Fixed-point ToOdd on `(mid + 2^-60) * 2^64`.
+    #[test]
+    fn round_fixed_point_to_odd_breaks_f32_midpoint() {
+        let mid_bits = (0.5_f64 + f64::from_bits(((1023 - 25) as u64) << 52)).to_bits();
         let fp = BigUint::from_u128(((1_u128 << 24) + 1) << 39).add(&BigUint::from_u64(1));
         assert_eq!(
             round_fixed_point(&fp, 64, TieBreak::ToOdd).to_bits(),

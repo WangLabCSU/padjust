@@ -200,134 +200,20 @@ mod tests {
     }
 
     #[test]
-    fn pi0_lambda_normalizes_negative_zero_and_defaults_to_bootstrap() {
+    fn pi0_lambda_normalizes_negative_zero() {
         assert_eq!(
             Pi0::lambda(-0.0).expect("valid"),
             Pi0::lambda(0.0).expect("valid")
         );
+    }
+
+    #[test]
+    fn pi0_defaults_to_bootstrap() {
         assert_eq!(Pi0::default(), Pi0::bootstrap());
     }
 
     #[test]
-    fn qvalue_fixed_pi0_scales_bh_values() {
-        let mut p = [0.005_f64, 0.03, 0.035, 0.04];
-        qvalue(p.iter_mut(), None, Pi0::fixed(0.5).expect("valid")).expect("valid p-values");
-        for (g, w) in p.iter().zip([0.01, 0.02, 0.02, 0.02]) {
-            assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
-        }
-    }
-
-    #[test]
-    fn qvalue_fixed_pi0_caps_padded_values_at_pi0() {
-        let mut p = [0.04_f64, 0.5];
-        qvalue(p.iter_mut(), Some(6), Pi0::fixed(0.5).expect("valid")).expect("valid p-values");
-        assert!((p[0] - 0.12).abs() <= 1e-15);
-        assert_eq!(p[1].to_bits(), 0.5_f64.to_bits());
-    }
-
-    #[test]
-    fn qvalue_fixed_pi0_scales_single_element() {
-        let mut p = [0.2_f64];
-        qvalue(p.iter_mut(), None, Pi0::fixed(0.5).expect("valid")).expect("valid p-values");
-        assert!((p[0] - 0.1).abs() <= 1e-15);
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn qvalue_keeps_the_full_total_and_tail_counts() {
-        let n = (1_usize << f64::MANTISSA_DIGITS) + 1;
-        let p = 0.05_f64 * f64::EPSILON / 2.0;
-        let mut fixed = [2.0 * p];
-        qvalue(fixed.iter_mut(), Some(n), Pi0::fixed(0.5).expect("valid")).expect("valid p-value");
-        assert_eq!(fixed[0].to_bits(), 0.05_f64.to_bits() + 1);
-
-        let mut tail = [p];
-        let mode = Pi0::lambda(f64::EPSILON / 8.0).expect("valid");
-        qvalue(tail.iter_mut(), Some(n + 1), mode).expect("valid p-value");
-        assert_eq!(tail[0].to_bits(), 0.05_f64.to_bits() + 1);
-
-        let mut shrunk = [1.110_223_024_625_156_6e-17_f64];
-        qvalue(
-            shrunk.iter_mut(),
-            Some((1_usize << 56) + 5),
-            Pi0::fixed(0.0625).expect("valid"),
-        )
-        .expect("valid p-value");
-        assert_eq!(shrunk[0].to_bits(), 0.050_000_000_000_000_01_f64.to_bits());
-    }
-
-    #[test]
-    fn qvalue_lambda_breaks_tiny_lambda_midpoint_upward() {
-        // With `p_mid = 2^-7 * (1 + 3 * 2^-52)`, `3 * p_mid / 2` lands at an exact
-        // midpoint whose lower neighbor has even LSB (so `3.0 * p_mid / 2.0` rounds
-        // down), while `1 / (1 - 1e-300) > 1` pushes the exact value strictly above
-        // the midpoint so it must round up.
-        let p_mid = f64::from_bits(0x3f80_0000_0000_0003);
-        let mut p = [0.0, p_mid, 0.5, 0.5];
-        qvalue(p.iter_mut(), None, Pi0::lambda(1e-300).expect("valid")).expect("valid");
-        let base_mid = (3.0 * p_mid) / 2.0;
-        assert_eq!(p[1].to_bits(), base_mid.to_bits() + 1);
-    }
-
-    #[test]
-    fn qvalue_fixed_pi0_matches_bioconductor_at_threshold() {
-        let mut p = [0.0625_f64; 3];
-        qvalue(p.iter_mut(), None, Pi0::fixed(0.8).expect("valid")).expect("valid p-values");
-        assert_eq!(p.iter().filter(|&&x| x <= 0.05).count(), 3);
-        assert_eq!(p.map(f64::to_bits), [0.05_f64.to_bits(); 3]);
-    }
-
-    #[test]
-    fn qvalue_lambda_estimates_pi0_from_tail_fraction() {
-        let mut p = [0.01_f64, 0.02, 0.06, 0.8];
-        qvalue(p.iter_mut(), None, Pi0::lambda(0.5).expect("valid")).expect("valid p-values");
-        for (g, w) in p.iter().zip([0.02, 0.02, 0.04, 0.4]) {
-            assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
-        }
-    }
-
-    #[test]
-    fn qvalue_lambda_zero_matches_fixed_one() {
-        let mut by_lambda = [0.04_f64, 0.001, 0.2, 0.01, 0.05];
-        qvalue(by_lambda.iter_mut(), None, Pi0::lambda(0.0).expect("valid"))
-            .expect("valid p-values");
-
-        let mut by_fixed = [0.04_f64, 0.001, 0.2, 0.01, 0.05];
-        qvalue(by_fixed.iter_mut(), None, Pi0::fixed(1.0).expect("valid")).expect("valid p-values");
-
-        assert_eq!(by_lambda.map(f64::to_bits), by_fixed.map(f64::to_bits));
-        for (g, w) in by_lambda.iter().zip([0.0625, 0.005, 0.2, 0.025, 0.0625]) {
-            assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
-        }
-    }
-
-    #[test]
-    fn qvalue_falls_back_to_bh_when_pi0_estimate_is_zero() {
-        for mode in [
-            Pi0::lambda(0.5).expect("valid"),
-            Pi0::bootstrap(),
-            Pi0::smoother(),
-        ] {
-            let mut p = [0.05_f64; 3];
-            qvalue(p.iter_mut(), None, mode).expect("valid p-values");
-            assert_eq!(p.map(f64::to_bits), [0.05_f64.to_bits(); 3], "{mode:?}");
-        }
-    }
-
-    #[test]
-    fn qvalue_unit_pi0_preserves_exact_threshold() {
-        for mode in [
-            Pi0::fixed(1.0).expect("valid"),
-            Pi0::lambda(0.0).expect("valid"),
-        ] {
-            let mut p = [0.05_f64; 3];
-            qvalue(p.iter_mut(), None, mode).expect("valid p-values");
-            assert_eq!(p.map(f64::to_bits), [0.05_f64.to_bits(); 3], "{mode:?}");
-        }
-    }
-
-    #[test]
-    fn qvalue_grid_estimators_fall_back_to_bh_when_max_p_below_final_grid_point() {
+    fn qvalue_grid_estimators_fall_back_to_bh_below_final_grid_point() {
         let mut p = [0.01_f64; 20];
         p[19] = 0.91;
 
@@ -342,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn qvalue_grid_estimators_run_when_max_p_reaches_0_95_or_is_padded() {
+    fn qvalue_grid_estimators_treat_padding_as_ones_at_0_95_threshold() {
         let mut base = [0.01_f64; 20];
         base[19] = 0.95;
 
@@ -361,35 +247,6 @@ mod tests {
                 assert_eq!(g.to_bits(), w.to_bits(), "{mode:?}");
             }
         }
-    }
-
-    #[test]
-    fn qvalue_bootstrap_matches_bioconductor_on_grid_boundary() {
-        let mut p = [0.041_f64, 0.15, 1.0];
-        qvalue(p.iter_mut(), None, Pi0::bootstrap()).expect("valid p-values");
-        let want = [
-            0.048_235_294_117_647_064,
-            0.088_235_294_117_647_06,
-            0.392_156_862_745_098_1,
-        ];
-        for (g, w) in p.iter().zip(want) {
-            assert!((g - w).abs() <= 1e-15, "got {g:.17e}, want {w:.17e}");
-        }
-    }
-
-    #[test]
-    fn qvalue_bootstrap_resolves_near_tied_mse_exactly() {
-        let mut p = [0.0_f64; 60];
-        p[..25].fill(0.037);
-        p[25..32].fill(0.16);
-        p[32..37].fill(0.26);
-        p[37..41].fill(0.36);
-        p[41..56].fill(0.81);
-        p[56..60].fill(0.96);
-
-        qvalue(p.iter_mut(), None, Pi0::bootstrap()).expect("valid p-values");
-        assert_eq!(p.iter().filter(|&&q| q <= 0.05).count(), 25);
-        assert_eq!(p[0].to_bits(), 0.048_628_571_428_571_424_f64.to_bits());
     }
 
     #[test]

@@ -325,19 +325,25 @@ mod tests {
     }
 
     #[test]
-    fn hommel_matches_expected_values_on_unsorted_and_padded_inputs() {
+    fn hommel_matches_expected_values_on_unsorted_input() {
         let mut unsorted = [0.04_f64, 0.001, 0.2, 0.01, 0.05];
         hommel(unsorted.iter_mut(), None).expect("valid p-values");
         for (g, w) in unsorted.iter().zip([0.08, 0.005, 0.2, 0.04, 0.1]) {
             assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
         }
+    }
 
+    #[test]
+    fn hommel_matches_expected_values_on_padded_input() {
         let mut padded = [0.04_f64, 0.001, 0.2, 0.01, 0.05];
         hommel(padded.iter_mut(), Some(8)).expect("valid p-values");
         for (g, w) in padded.iter().zip([0.2, 0.008, 0.8, 0.07, 0.25]) {
             assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
         }
+    }
 
+    #[test]
+    fn hommel_preserves_ties_with_padding() {
         let mut ties = [0.03_f64; 4];
         hommel(ties.iter_mut(), Some(6)).expect("valid p-values");
         assert_eq!(ties.map(f64::to_bits), [0.09_f64.to_bits(); 4]);

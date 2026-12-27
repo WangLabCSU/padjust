@@ -417,15 +417,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn biguint_encapsulated_helpers_match_exact_semantics() {
+    fn biguint_u64_conversions() {
         assert_eq!(BigUint::zero().low_u64(), 0);
         assert_eq!(BigUint::zero().to_u64(), Some(0));
         assert_eq!(BigUint::from_u64(42).to_u64(), Some(42));
         let big = BigUint::from_u128((1_u128 << 64) + 7);
         assert_eq!(big.low_u64(), 7);
         assert_eq!(big.to_u64(), None);
+    }
 
-        // `cmp_low_bits_half`: exact half, below half, above half across word boundary.
+    #[test]
+    fn biguint_cmp_low_bits_half_across_word_boundary() {
         let exact_half = BigUint::from_u64(1).shl_bits(64);
         assert_eq!(exact_half.cmp_low_bits_half(65), (true, Ordering::Equal));
         assert_eq!(
@@ -440,14 +442,17 @@ mod tests {
             BigUint::zero().cmp_low_bits_half(65),
             (false, Ordering::Less)
         );
+    }
 
-        // `mul_fixed_trunc` matches `(a * b) >> (64 * words)` and exact remainder check.
+    #[test]
+    fn biguint_mul_fixed_trunc_reports_exact_truncation() {
         let a = BigUint::from_u128((3_u128 << 64) + 5);
         let b = BigUint::from_u128((7_u128 << 64) + 11);
         let full = a.mul(&b);
         let (hi, trunc) = a.mul_fixed_trunc(&b, 1);
         assert_eq!(hi, full.shr_bits(64));
         assert!(trunc);
+
         let exact_a = BigUint::from_u64(3).shl_bits(64);
         let exact_b = BigUint::from_u64(7);
         let (hi2, trunc2) = exact_a.mul_fixed_trunc(&exact_b, 1);
@@ -456,14 +461,17 @@ mod tests {
     }
 
     #[test]
-    fn biguint_div_rem_handles_knuth_edge_cases() {
+    fn biguint_div_rem_clamps_qhat_overflow() {
         // Trigger `qhat > u64::MAX` clamping (`qhat == 2^64 + 1`) in Knuth step D3.
         let divisor = BigUint::from_limbs(vec![u64::MAX, 1_u64 << 63]);
         let dividend = BigUint::from_limbs(vec![0, u64::MAX - 1, 1_u64 << 63]);
         let (q, r) = dividend.div_rem(&divisor);
         assert_eq!(q.mul(&divisor).add(&r), dividend);
         assert!(r < divisor);
+    }
 
+    #[test]
+    fn biguint_div_rem_handles_knuth_add_back() {
         // Trigger Knuth step D6 add-back (`underflow == true`):
         // v = [1, 1, 1<<63], u = [0, 2, 0, 1] -> D3 gives qhat=2, rhat=0, qhat*v2 == u[1],
         // and the nonzero v[0]=1 forces borrow underflow and add-back to q=1.

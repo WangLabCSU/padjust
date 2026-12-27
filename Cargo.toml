@@ -14,6 +14,8 @@ thiserror = { version = "2", default-features = false }
 
 [dev-dependencies]
 criterion = "0.5"
+num-rational = "0.4.2"
+num-traits = "0.2"
 proptest = "1"
 
 [[bench]]

@@ -198,21 +198,21 @@ fn smoother_exact_rational(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::algorithms::qvalue::{Pi0, qvalue};
+    use crate::numeric::RoundF64;
     use crate::numeric::rounding::TieBreak;
 
     #[test]
-    fn qvalue_smoother_exact_rational_matches_fast_path() {
-        let mut mixture = [0.0_f64; 100];
-        for (i, slot) in mixture[..40].iter_mut().enumerate() {
+    fn qvalue_smoother_matches_exact_rational_evaluation() {
+        let mut sorted = [0.0_f64; 100];
+        for (i, slot) in sorted[..40].iter_mut().enumerate() {
             *slot = 1e-4 * ((i + 1) as f64);
         }
-        for (i, slot) in mixture[40..].iter_mut().enumerate() {
+        for (i, slot) in sorted[40..].iter_mut().enumerate() {
             *slot = ((i as f64) + 0.5) / 60.0;
         }
-        let mut slots_copy = mixture;
-        slots_copy.sort_unstable_by_key(|s| s.abs().to_bits());
-        let counts = grid_counts(&slots_copy, 100);
+        sorted.sort_unstable_by_key(|s| s.abs().to_bits());
+
+        let counts = grid_counts(&sorted, 100);
         let (num, den, exp) = smoother_exact_rational(&counts, 100).expect("valid smoother pi0");
 
         let mut expected = [0.0_f64; 100];
@@ -223,7 +223,7 @@ mod tests {
             TieBreak::ToEven,
         ));
         for i in (0..100).rev() {
-            let (mp, ep) = decompose_pos(mixture[i]);
+            let (mp, ep) = decompose_pos(sorted[i]);
             let cand = round_big_ratio(
                 &num.mul_u64(mp),
                 &den.mul_u64((i + 1) as u64),
@@ -234,8 +234,8 @@ mod tests {
             expected[i] = running_min;
         }
 
-        let mut got = mixture;
-        qvalue(got.iter_mut(), None, Pi0::smoother()).expect("valid");
+        let mut got = sorted;
+        qvalue_smoother::<RoundF64>(&mut got, 100);
         for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(g.to_bits(), e.to_bits(), "mismatch at rank {}", i + 1);
         }

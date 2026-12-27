@@ -74,16 +74,11 @@ mod tests {
 
     #[test]
     fn bh_avoids_double_rounding_on_non_binary_rank() {
-        // Exact `7 * p / 3` rounds differently from `(7.0 / 3.0) * p`.
+        // Exact `7 * p / 3` rounds to `0.22104274044603256`, whereas `(7.0 / 3.0) * p`
+        // double-rounds up to `0.2210427404460326`.
         let p_val = 0.094_732_603_048_299_67_f64;
         let mut p = [0.001_f64, 0.01, p_val];
         benjamini_hochberg(p.iter_mut(), Some(7)).expect("valid p-values");
-        let exact = crate::numeric::exact::round_mul_div_u64(
-            p_val,
-            7,
-            3,
-            crate::numeric::rounding::TieBreak::ToEven,
-        );
-        assert_eq!(p[2].to_bits(), exact.to_bits());
+        assert_eq!(p[2].to_bits(), 0.221_042_740_446_032_56_f64.to_bits());
     }
 }

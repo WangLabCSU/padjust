@@ -197,3 +197,55 @@ fn qvalue_lambda_exact<R: RoundTarget>(p: f64, w: usize, den_rank: usize, lambda
     let den = one_minus_l_num.mul_u64(den_rank as u64);
     round_big_ratio(&num, &den, ep - el, R::TIE)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::numeric::RoundF64;
+
+    #[test]
+    fn qvalue_at_lambda_estimates_pi0_from_tail_fraction() {
+        let mut sorted = [0.01_f64, 0.02, 0.06, 0.8];
+        qvalue_at_lambda::<RoundF64>(&mut sorted, 4, 1, 0.5);
+        for (g, w) in sorted.iter().zip([0.02, 0.02, 0.04, 0.4]) {
+            assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
+        }
+    }
+
+    #[test]
+    fn qvalue_at_lambda_zero_preserves_exact_bh_values() {
+        let mut sorted = [0.001_f64, 0.01, 0.04, 0.05, 0.2];
+        qvalue_at_lambda::<RoundF64>(&mut sorted, 5, 5, 0.0);
+        for (g, w) in sorted.iter().zip([0.005, 0.025, 0.0625, 0.0625, 0.2]) {
+            assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
+        }
+    }
+
+    #[test]
+    fn qvalue_at_lambda_falls_back_to_bh_when_tail_count_is_zero() {
+        let mut sorted = [0.05_f64; 3];
+        qvalue_at_lambda::<RoundF64>(&mut sorted, 3, 0, 0.5);
+        assert_eq!(sorted.map(f64::to_bits), [0.05_f64.to_bits(); 3]);
+    }
+
+    #[test]
+    fn qvalue_at_lambda_breaks_tiny_lambda_midpoint_upward() {
+        // `3 * p_mid / 2` lands at an exact midpoint with even lower neighbor,
+        // while `1 / (1 - 1e-300) > 1` pushes the exact value strictly above it.
+        let p_mid = f64::from_bits(0x3f80_0000_0000_0003);
+        let mut sorted = [0.0, p_mid, 0.5, 0.5];
+        qvalue_at_lambda::<RoundF64>(&mut sorted, 4, 3, 1e-300);
+        let base_mid = (3.0 * p_mid) / 2.0;
+        assert_eq!(sorted[1].to_bits(), base_mid.to_bits() + 1);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn qvalue_at_lambda_keeps_low_bits_for_large_tail_count() {
+        let n = (1_usize << f64::MANTISSA_DIGITS) + 1;
+        let p = 0.05_f64 * f64::EPSILON / 2.0;
+        let mut sorted = [p];
+        qvalue_at_lambda::<RoundF64>(&mut sorted, n + 1, n, f64::EPSILON / 8.0);
+        assert_eq!(sorted[0].to_bits(), 0.05_f64.to_bits() + 1);
+    }
+}

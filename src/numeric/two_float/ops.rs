@@ -267,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn arithmetic_preserves_rounding_residuals() {
+    fn add_and_sub_preserve_residuals() {
         assert_eq!(TwoFloat::default(), TwoFloat::ZERO);
 
         let sum = TwoFloat::new_add(1.0, 1e-20);
@@ -278,26 +278,28 @@ mod tests {
         assert_eq!(2.0 * sum, TwoFloat::new(2.0, 2e-20));
         assert_eq!(sum / 2.0, TwoFloat::new(0.5, 5e-21));
         assert_eq!(1.0 / sum, TwoFloat::new(1.0, -1e-20));
+    }
 
+    #[test]
+    fn mul_and_veltkamp_split_preserve_residuals() {
         let prod = TwoFloat::new_mul_with_fma(0.3, 10.0);
         assert_eq!(prod, TwoFloat::new_mul(0.3, 10.0));
         assert!(prod < TwoFloat::from(3.0));
 
-        // Truncating bit-mask splits leave 27-bit low halves whose product needs
-        // 54 bits and rounds; Veltkamp's split keeps `|lo| <= 2^26` so `lo * lo` is exact.
+        // Veltkamp's split keeps `|lo| <= 2^26` so `lo * lo` is exact.
         let low_heavy = f64::from_bits(1.0_f64.to_bits() | ((1_u64 << 27) - 1));
         let sq = TwoFloat::new_mul(low_heavy, low_heavy);
         assert_eq!(sq, TwoFloat::new_mul_with_fma(low_heavy, low_heavy));
-        // `(1 + (2^27 - 1) * 2^-52)^2 = 1 + (2^28 - 2) * 2^-52 + (2^27 - 1)^2 * 2^-104`.
-        // The high f64 holds `1 + (2^28 - 2) * 2^-52 + 2^2 * 2^-52`; exact `lo` ends in `+1 * 2^-104`.
         assert_eq!(
             sq.lo().to_bits(),
             (-2.0_f64.powi(-76) + 2.0_f64.powi(-104)).to_bits()
         );
+    }
 
+    #[test]
+    fn div_and_assign_ops_preserve_residuals() {
         let third = TwoFloat::new_div(1.0, 3.0);
         assert_eq!((third * 3.0).hi().to_bits(), 1.0_f64.to_bits());
-
         let neg_third = TwoFloat::new_div(-1.0, 3.0);
         assert_eq!((neg_third * 3.0).hi().to_bits(), (-1.0_f64).to_bits());
 
@@ -310,6 +312,7 @@ mod tests {
         acc /= TwoFloat::from(3.0);
         acc -= TwoFloat::from(1e-20);
         assert_eq!(acc.hi().to_bits(), 0.0_f64.to_bits());
+
         let mut scaled = TwoFloat::from(1.0);
         scaled /= 3.0;
         scaled *= TwoFloat::from(3.0);

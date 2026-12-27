@@ -164,3 +164,38 @@ fn bootstrap_select_exact(counts: &[usize; GRID_LEN], n: usize) -> usize {
     }
     best_j
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::numeric::RoundF64;
+
+    #[test]
+    fn qvalue_bootstrap_matches_bioconductor_on_grid_boundary() {
+        let mut sorted = [0.041_f64, 0.15, 1.0];
+        qvalue_bootstrap::<RoundF64>(&mut sorted, 3);
+        let want = [
+            0.048_235_294_117_647_064,
+            0.088_235_294_117_647_06,
+            0.392_156_862_745_098_1,
+        ];
+        for (g, w) in sorted.iter().zip(want) {
+            assert!((g - w).abs() <= 1e-15, "got {g:.17e}, want {w:.17e}");
+        }
+    }
+
+    #[test]
+    fn qvalue_bootstrap_resolves_near_tied_mse_exactly() {
+        let mut sorted = [0.0_f64; 60];
+        sorted[..25].fill(0.037);
+        sorted[25..32].fill(0.16);
+        sorted[32..37].fill(0.26);
+        sorted[37..41].fill(0.36);
+        sorted[41..56].fill(0.81);
+        sorted[56..60].fill(0.96);
+
+        qvalue_bootstrap::<RoundF64>(&mut sorted, 60);
+        assert_eq!(sorted.iter().filter(|&&q| q <= 0.05).count(), 25);
+        assert_eq!(sorted[0].to_bits(), 0.048_628_571_428_571_424_f64.to_bits());
+    }
+}

@@ -31,3 +31,61 @@ fn qvalue_fixed_exact<R: RoundTarget>(p: f64, pi0: f64, n: usize, rank: usize) -
     let den = BigUint::from_u64(rank as u64);
     round_big_ratio(&num, &den, ep + epi, R::TIE)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::numeric::RoundF64;
+
+    #[test]
+    fn qvalue_fixed_scales_bh_values() {
+        let mut sorted = [0.005_f64, 0.03, 0.035, 0.04];
+        qvalue_fixed::<RoundF64>(&mut sorted, 4, 0.5);
+        for (g, w) in sorted.iter().zip([0.01, 0.02, 0.02, 0.02]) {
+            assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
+        }
+    }
+
+    #[test]
+    fn qvalue_fixed_caps_padded_values_at_pi0() {
+        let mut sorted = [0.04_f64, 0.5];
+        qvalue_fixed::<RoundF64>(&mut sorted, 6, 0.5);
+        assert!((sorted[0] - 0.12).abs() <= 1e-15);
+        assert_eq!(sorted[1].to_bits(), 0.5_f64.to_bits());
+    }
+
+    #[test]
+    fn qvalue_fixed_scales_single_element() {
+        let mut sorted = [0.2_f64];
+        qvalue_fixed::<RoundF64>(&mut sorted, 1, 0.5);
+        assert!((sorted[0] - 0.1).abs() <= 1e-15);
+    }
+
+    #[test]
+    fn qvalue_fixed_matches_bioconductor_at_threshold() {
+        let mut sorted = [0.0625_f64; 3];
+        qvalue_fixed::<RoundF64>(&mut sorted, 3, 0.8);
+        assert_eq!(sorted.map(f64::to_bits), [0.05_f64.to_bits(); 3]);
+    }
+
+    #[test]
+    fn qvalue_fixed_unit_pi0_preserves_exact_threshold() {
+        let mut sorted = [0.05_f64; 3];
+        qvalue_fixed::<RoundF64>(&mut sorted, 3, 1.0);
+        assert_eq!(sorted.map(f64::to_bits), [0.05_f64.to_bits(); 3]);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn qvalue_fixed_keeps_low_bits_for_large_n() {
+        let n = (1_usize << f64::MANTISSA_DIGITS) + 1;
+        let p = 0.05_f64 * f64::EPSILON;
+        let mut sorted = [p];
+        qvalue_fixed::<RoundF64>(&mut sorted, n, 0.5);
+        assert_eq!(sorted[0].to_bits(), 0.05_f64.to_bits() + 1);
+
+        let mut shrunk = [1.110_223_024_625_156_6e-17_f64];
+        qvalue_fixed::<RoundF64>(&mut shrunk, (1_usize << 56) + 5, 0.0625);
+        assert_eq!(shrunk[0].to_bits(), 0.050_000_000_000_000_01_f64.to_bits());
+    }
+}
