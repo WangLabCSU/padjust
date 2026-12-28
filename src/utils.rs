@@ -89,7 +89,7 @@ pub(crate) fn apply_sorted_slice<T: Float>(
         SliceOrder::Unsorted if m <= STACK_LIMIT => {
             apply_ranking_by_sort(p, m, n, f);
         }
-        SliceOrder::Unsorted if use_u32_pairs::<T>(p.len()) => {
+        SliceOrder::Unsorted if use_u32_index::<T>(p.len()) => {
             apply_ranking_by_radix_u32(p, m, n, f);
         }
         SliceOrder::Unsorted => {
@@ -119,17 +119,21 @@ where
     T: Float + 'a,
     I: Iterator<Item = &'a mut T>,
 {
-    apply_unsorted_iter(iter, explicit_n, |slots, n| {
-        if slots.is_sorted_by(|a, b| **a <= **b) {
+    apply_unsorted_iter(iter, explicit_n, |slots, n| match slots_order(slots) {
+        SliceOrder::Ascending => {
             apply_with_ranked::<T, _>(slots, n, f);
-        } else if slots.is_sorted_by(|a, b| **a >= **b) {
+        }
+        SliceOrder::Descending => {
             slots.reverse();
             apply_with_ranked::<T, _>(slots, n, f);
-        } else if slots.len() <= STACK_LIMIT {
+        }
+        SliceOrder::Unsorted if slots.len() <= STACK_LIMIT => {
             apply_ranking_by_sort::<T, _>(slots, slots.len(), n, f);
-        } else if use_u32_pairs::<T>(slots.len()) {
+        }
+        SliceOrder::Unsorted if use_u32_index::<T>(slots.len()) => {
             apply_ranking_by_radix_u32::<T, _>(slots, slots.len(), n, f);
-        } else {
+        }
+        SliceOrder::Unsorted => {
             // Sort the collected `&mut T` references directly (8 bytes/element on
             // 64-bit targets) instead of allocating 16-byte `(f64, u32)` pairs.
             radsort::sort_by_key(slots, |slot| slot.abs().to_bits());
@@ -141,7 +145,7 @@ where
 /// Pair `(f32, u32)` fits in 8 bytes with the value inline (no pointer chasing
 /// during radix passes). For `f64` (16-byte pairs) or lengths beyond `u32::MAX`,
 /// sorting `&mut T` references directly halves the per-pass element size.
-fn use_u32_pairs<T: Float>(len: usize) -> bool {
+fn use_u32_index<T: Float>(len: usize) -> bool {
     core::mem::size_of::<T>() == core::mem::size_of::<u32>() && u32::try_from(len).is_ok()
 }
 
@@ -385,6 +389,29 @@ fn check_slice_with_order<T: Float>(p: &[T]) -> Result<(usize, SliceOrder), Erro
         SliceOrder::Unsorted
     };
     Ok((p.len(), order))
+}
+
+fn slots_order<T: Float>(slots: &[&mut T]) -> SliceOrder {
+    let Some((first, rest)) = slots.split_first() else {
+        return SliceOrder::Ascending;
+    };
+    let mut prev = **first;
+    let mut ascending = true;
+    let mut descending = true;
+    for slot in rest {
+        let curr = **slot;
+        ascending &= prev <= curr;
+        descending &= prev >= curr;
+        if !ascending && !descending {
+            return SliceOrder::Unsorted;
+        }
+        prev = curr;
+    }
+    if ascending {
+        SliceOrder::Ascending
+    } else {
+        SliceOrder::Descending
+    }
 }
 
 pub(crate) fn validate_iter<T: Float, I: Iterator<Item = T>>(iter: I) -> Result<usize, Error> {
