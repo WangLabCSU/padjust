@@ -979,117 +979,152 @@ mod tests {
     }
 
     #[test]
-    fn apply_sorted_f64_handles_dynamic_key_edge_cases_and_stability() {
-        // 1. All values share the exact same top 32 bits (`shift == 0`) with ties
-        //    in genuinely unsorted order so it exercises `apply_ranking_by_radix_f64_u32`.
+    fn apply_ranking_by_radix_f64_u32_sorts_shared_upper_bits_stably() {
         let base = 0.5_f64.to_bits();
-        let mut same_top: Vec<f64> = (0..700_u64)
+        let mut values: Vec<f64> = (0..700_u64)
             .map(|i| f64::from_bits(base | (((i / 2) ^ 0x155) * 17)))
             .collect();
-        let mut expected_ranks = same_top.clone();
-        expected_ranks.sort_by_key(|v| v.abs().to_bits());
+        let mut expected_sorted = values.clone();
+        expected_sorted.sort_by_key(|v| v.to_bits());
+
         let mut seen = Vec::new();
-        apply_sorted_slice(&mut same_top, None, |sorted, _| {
+        apply_sorted_slice(&mut values, None, |sorted, _| {
             seen = sorted.to_vec();
             for (rank, slot) in sorted.iter_mut().enumerate() {
                 *slot = rank as f64;
             }
         })
         .expect("valid same-top32 slice");
+
         assert_eq!(
             seen.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            expected_ranks
+            expected_sorted
                 .iter()
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>()
         );
-        // Ties at even/odd adjacent indices must preserve original input order.
-        for pair in same_top.chunks_exact(2) {
+        for pair in values.chunks_exact(2) {
             assert_eq!((pair[0] + 1.0).to_bits(), pair[1].to_bits());
         }
+    }
 
-        // 2. Three narrow intervals: triggers `shift > 0` plus large (> 512),
-        //    medium (3..=512), and 2-element tied runs in `refine_tied_f64_run`.
-        let mut narrow = Vec::new();
+    #[test]
+    fn apply_ranking_by_radix_f64_u32_refines_two_medium_and_large_tied_runs() {
         let base_a = 1e-10_f64.to_bits();
         let base_b = 0.01_f64.to_bits();
         let base_c = 0.75_f64.to_bits();
+        let mut values = Vec::with_capacity(652);
+        // Large tied run (> STACK_LIMIT) with ties inside the run.
         for i in (0..600_u64).rev() {
-            narrow.push(f64::from_bits(base_a + (i % 200)));
+            values.push(f64::from_bits(base_a + (i % 200)));
         }
+        // Medium tied run (3..=STACK_LIMIT).
         for i in (0..50_u64).rev() {
-            narrow.push(f64::from_bits(base_b + i));
+            values.push(f64::from_bits(base_b + i));
         }
-        narrow.push(f64::from_bits(base_c + 2));
-        narrow.push(f64::from_bits(base_c + 1));
-        let mut narrow_iter = narrow.clone();
+        // Two-element tied run.
+        values.push(f64::from_bits(base_c + 2));
+        values.push(f64::from_bits(base_c + 1));
+
+        let mut iter_values = values.clone();
         let assign_rank = |sorted: &mut [f64], _| {
             assert!(sorted.windows(2).all(|w| w[0].to_bits() <= w[1].to_bits()));
             for (rank, slot) in sorted.iter_mut().enumerate() {
                 *slot = rank as f64;
             }
         };
-        apply_sorted_slice(&mut narrow, None, assign_rank).expect("valid narrow slice");
-        apply_sorted_iter(narrow_iter.iter_mut(), None, assign_rank).expect("valid narrow iter");
-        assert_eq!(
-            narrow.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            narrow_iter.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        );
+        apply_sorted_slice(&mut values, None, assign_rank).expect("valid narrow slice");
+        apply_sorted_iter(iter_values.iter_mut(), None, assign_rank).expect("valid narrow iter");
 
-        // 3. Subnormals + signed zeros + NaNs (`shift < 31`).
-        let mut subnormals: Vec<f64> = (0..650_u64)
+        // Verify explicit ranks across all three runs:
+        // - base_a + 199 appears at indices 0, 200, 400 -> ranks 597, 598, 599
+        // - base_b + 49 at index 600 -> rank 649; base_b + 0 at index 649 -> rank 600
+        // - base_c + 2 at index 650 -> rank 651; base_c + 1 at index 651 -> rank 650
+        assert_eq!(values[0].to_bits(), 597.0_f64.to_bits());
+        assert_eq!(values[200].to_bits(), 598.0_f64.to_bits());
+        assert_eq!(values[400].to_bits(), 599.0_f64.to_bits());
+        assert_eq!(values[600].to_bits(), 649.0_f64.to_bits());
+        assert_eq!(values[649].to_bits(), 600.0_f64.to_bits());
+        assert_eq!(values[650].to_bits(), 651.0_f64.to_bits());
+        assert_eq!(values[651].to_bits(), 650.0_f64.to_bits());
+        assert_eq!(
+            values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            iter_values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn apply_ranking_by_radix_f64_u32_orders_subnormals_around_nans_and_signed_zeros() {
+        let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+        let mut values: Vec<f64> = (0..650_u64)
             .map(|i| match i {
                 0 => -0.0,
                 1 => 0.0,
-                i if i % 11 == 0 => f64::NAN,
+                i if i % 11 == 0 => nan,
                 _ => f64::from_bits(700 - i),
             })
             .collect();
-        let mut subnormals_iter = subnormals.clone();
-        let scale_sub = |sorted: &mut [f64], _| {
+        let mut iter_values = values.clone();
+
+        let scale = |sorted: &mut [f64], _| {
             assert!(sorted.windows(2).all(|w| w[0] <= w[1]));
+            assert_eq!(sorted[0].to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(sorted[1].to_bits(), 0.0_f64.to_bits());
+            assert_eq!(sorted[2].to_bits(), 52_u64);
             for slot in sorted.iter_mut() {
                 if *slot != 0.0 {
                     *slot = (*slot * 2.0).min(1.0);
                 }
             }
         };
-        apply_sorted_slice(&mut subnormals, None, scale_sub).expect("valid subnormal slice");
-        apply_sorted_iter(subnormals_iter.iter_mut(), None, scale_sub)
-            .expect("valid subnormal iter");
-        assert_eq!(subnormals[0].to_bits(), (-0.0_f64).to_bits());
-        assert_eq!(subnormals[1].to_bits(), 0.0_f64.to_bits());
-        assert_eq!(
-            subnormals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            subnormals_iter
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>()
-        );
+        apply_sorted_slice(&mut values, None, scale).expect("valid subnormal slice");
+        apply_sorted_iter(iter_values.iter_mut(), None, scale).expect("valid subnormal iter");
 
-        // 4. All-equal non-NaN values interleaved with NaNs (`diff == 0`).
+        assert_eq!(values[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(values[1].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(values[11].to_bits(), nan.to_bits());
+        assert_eq!(values[648].to_bits(), 104_u64);
+        assert_eq!(values[649].to_bits(), nan.to_bits());
+        assert_eq!(
+            values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            iter_values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn apply_ranking_by_radix_f64_u32_skips_sorting_when_all_finite_values_are_equal() {
         let nan = f64::from_bits(0x7ff8_0000_0000_0042);
-        let mut equal_with_nan = vec![0.25_f64; 600];
-        equal_with_nan[10] = nan;
-        equal_with_nan[300] = nan;
-        apply_sorted_slice(&mut equal_with_nan, None, |sorted, n| {
+        let mut values = vec![0.25_f64; 600];
+        values[10] = nan;
+        values[300] = nan;
+
+        apply_sorted_slice(&mut values, None, |sorted, n| {
             assert_eq!(n, 598);
+            assert_eq!(sorted.len(), 598);
             sorted.fill(0.5);
         })
         .expect("valid equal-with-nan slice");
-        assert_eq!(equal_with_nan[10].to_bits(), nan.to_bits());
-        assert_eq!(equal_with_nan[300].to_bits(), nan.to_bits());
-        assert_eq!(equal_with_nan[0].to_bits(), 0.5_f64.to_bits());
 
-        let mut zeros_with_nan = vec![0.0_f64; 600];
-        zeros_with_nan[0] = -0.0;
-        zeros_with_nan[5] = nan;
-        apply_sorted_slice(&mut zeros_with_nan, None, |_, _| {
+        assert_eq!(values[0].to_bits(), 0.5_f64.to_bits());
+        assert_eq!(values[10].to_bits(), nan.to_bits());
+        assert_eq!(values[300].to_bits(), nan.to_bits());
+        assert_eq!(values[599].to_bits(), 0.5_f64.to_bits());
+    }
+
+    #[test]
+    fn apply_ranking_by_radix_f64_u32_preserves_signed_zeros_when_all_finite_values_are_zero() {
+        let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+        let mut values = vec![0.0_f64; 600];
+        values[0] = -0.0;
+        values[5] = nan;
+
+        apply_sorted_slice(&mut values, None, |_, _| {
             unreachable!("all-zero input skips f");
         })
         .expect("valid zeros-with-nan slice");
-        assert_eq!(zeros_with_nan[0].to_bits(), (-0.0_f64).to_bits());
-        assert_eq!(zeros_with_nan[1].to_bits(), 0.0_f64.to_bits());
-        assert_eq!(zeros_with_nan[5].to_bits(), nan.to_bits());
+
+        assert_eq!(values[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(values[1].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(values[5].to_bits(), nan.to_bits());
     }
 }
