@@ -89,8 +89,12 @@ pub(crate) fn apply_sorted_slice<T: Float>(
         SliceOrder::Unsorted if m <= STACK_LIMIT => {
             apply_ranking_by_sort(p, m, n, f);
         }
-        SliceOrder::Unsorted if use_u32_index::<T>(p.len()) => {
-            apply_ranking_by_radix_u32(p, m, n, f);
+        SliceOrder::Unsorted if u32::try_from(p.len()).is_ok() => {
+            if core::mem::size_of::<T>() == core::mem::size_of::<u32>() {
+                apply_ranking_by_radix_f32_u32(p, m, n, f);
+            } else {
+                apply_ranking_by_radix_f64_u32(p, m, n, f);
+            }
         }
         SliceOrder::Unsorted => {
             let mut refs: Vec<&mut T> = if m == p.len() {
@@ -130,8 +134,12 @@ where
         SliceOrder::Unsorted if slots.len() <= STACK_LIMIT => {
             apply_ranking_by_sort::<T, _>(slots, slots.len(), n, f);
         }
-        SliceOrder::Unsorted if use_u32_index::<T>(slots.len()) => {
-            apply_ranking_by_radix_u32::<T, _>(slots, slots.len(), n, f);
+        SliceOrder::Unsorted if u32::try_from(slots.len()).is_ok() => {
+            if core::mem::size_of::<T>() == core::mem::size_of::<u32>() {
+                apply_ranking_by_radix_f32_u32::<T, _>(slots, slots.len(), n, f);
+            } else {
+                apply_ranking_by_radix_f64_u32::<T, _>(slots, slots.len(), n, f);
+            }
         }
         SliceOrder::Unsorted => {
             // Sort the collected `&mut T` references directly (8 bytes/element on
@@ -140,13 +148,6 @@ where
             apply_with_ranked::<T, _>(slots, n, f);
         }
     })
-}
-
-/// Pair `(f32, u32)` fits in 8 bytes with the value inline (no pointer chasing
-/// during radix passes). For `f64` (16-byte pairs) or lengths beyond `u32::MAX`,
-/// sorting `&mut T` references directly halves the per-pass element size.
-fn use_u32_index<T: Float>(len: usize) -> bool {
-    core::mem::size_of::<T>() == core::mem::size_of::<u32>() && u32::try_from(len).is_ok()
 }
 
 fn apply_with_ranked<T: Float, S: BorrowMut<T>>(
@@ -210,7 +211,7 @@ fn apply_ranking_by_sort<T: Float, S: BorrowMut<T>>(
     }
 }
 
-fn apply_ranking_by_radix_u32<T: Float, S: BorrowMut<T>>(
+fn apply_ranking_by_radix_f32_u32<T: Float, S: BorrowMut<T>>(
     slots: &mut [S],
     m: usize,
     n: usize,
@@ -260,6 +261,172 @@ fn apply_ranking_by_radix_u32<T: Float, S: BorrowMut<T>>(
     f(&mut values, n);
     for ((_, i), value) in order.into_iter().zip(values) {
         *slots[i as usize].borrow_mut() = T::from_f64(value);
+    }
+}
+
+/// Dynamic 32-bit inline radix ranking for `f64` slices/iterators up to `u32::MAX`.
+///
+/// Packs `(key32, idx)` into 8 bytes so `radsort` runs at most 4 inline byte
+/// passes with zero pointer chasing, selecting the 32-bit window starting at
+/// the highest differing bit across all finite values. Any equal-key runs are
+/// refined by their remaining lower bits (which always fit in `u32` since
+/// `shift <= 31`), preserving stability for ties and signed zeros.
+fn apply_ranking_by_radix_f64_u32<T: Float, S: BorrowMut<T>>(
+    slots: &mut [S],
+    m: usize,
+    n: usize,
+    f: impl FnOnce(&mut [f64], usize),
+) {
+    let (first, diff) = if m == slots.len() {
+        let Some((head, tail)) = slots.split_first() else {
+            return;
+        };
+        let first = (*head.borrow()).into().abs().to_bits();
+        let mut diff = 0_u64;
+        for slot in tail {
+            let bits = (*slot.borrow()).into().abs().to_bits();
+            diff |= bits ^ first;
+        }
+        (first, diff)
+    } else {
+        let Some(first_idx) = slots.iter().position(|slot| !slot.borrow().is_nan()) else {
+            return;
+        };
+        let first = (*slots[first_idx].borrow()).into().abs().to_bits();
+        let mut diff = 0_u64;
+        for slot in &slots[first_idx + 1..] {
+            let value: f64 = (*slot.borrow()).into();
+            let bits = value.abs().to_bits();
+            // Branchless mask (`0` for `NaN`, `u64::MAX` for finite values)
+            // avoids branch mispredictions on random `NaN`s.
+            let mask = 0_u64.wrapping_sub(u64::from(!value.is_nan()));
+            diff |= (bits ^ first) & mask;
+        }
+        (first, diff)
+    };
+
+    // All non-`NaN` elements have identical magnitude (e.g. equal values
+    // interleaved with `NaN`s): skip sorting completely.
+    if diff == 0 {
+        if first != 0 {
+            let mut values = alloc::vec![f64::from_bits(first); m];
+            f(&mut values, n);
+            let mut out = values.into_iter();
+            for slot in slots.iter_mut() {
+                if !slot.borrow().is_nan() {
+                    if let Some(value) = out.next() {
+                        *slot.borrow_mut() = T::from_f64(value);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let highest_bit = diff.ilog2();
+    let shift = highest_bit.saturating_sub(31);
+
+    let mut order: Vec<(u32, u32)> = if m == slots.len() {
+        // Use `enumerate()` rather than `zip(0_u32..)` so the iterator stays
+        // `TrustedLen` and `collect()` writes directly without growth checks.
+        slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "extracts the 32-bit key window at `shift`; caller verified slots.len() fits in u32"
+                )]
+                (
+                    ((*slot.borrow()).into().abs().to_bits() >> shift) as u32,
+                    i as u32,
+                )
+            })
+            .collect()
+    } else {
+        // Branchless `NaN` compaction (same strategy as `apply_ranking_by_radix_u32`).
+        let mut buf = alloc::vec![(0_u32, 0_u32); m + 1];
+        let mut out = 0_usize;
+        for (slot, i) in slots.iter().zip(0_u32..) {
+            let value: f64 = (*slot.borrow()).into();
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "extracts the 32-bit key window at `shift`"
+            )]
+            let key = (value.abs().to_bits() >> shift) as u32;
+            buf[out] = (key, i);
+            out += usize::from(!value.is_nan());
+        }
+        debug_assert_eq!(out, m);
+        buf.truncate(m);
+        buf
+    };
+
+    radsort::sort_by_key(&mut order, |&(key, _)| key);
+
+    if shift > 0 {
+        let mut start = 0_usize;
+        while start < order.len() {
+            let key = order[start].0;
+            let mut end = start + 1;
+            while end < order.len() && order[end].0 == key {
+                end += 1;
+            }
+            if end - start > 1 {
+                refine_tied_f64_run(slots, &mut order[start..end]);
+            }
+            start = end;
+        }
+    }
+
+    let mut values: Vec<f64> = order
+        .iter()
+        .map(|&(_, i)| (*slots[i as usize].borrow()).into())
+        .collect();
+    if values.last().is_some_and(|&v| v != 0.0) {
+        f(&mut values, n);
+        for ((_, i), value) in order.into_iter().zip(values) {
+            *slots[i as usize].borrow_mut() = T::from_f64(value);
+        }
+    }
+}
+
+/// Refines a contiguous run of elements sharing the same upper `64 - shift`
+/// bits (`1 <= shift <= 31`). All remaining distinguishing bits fit in `u32`,
+/// and `run` is already stably ordered by original index from stage 1.
+#[inline]
+fn refine_tied_f64_run<T: Float, S: BorrowMut<T>>(slots: &[S], run: &mut [(u32, u32)]) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "upper bits are identical in this run and shift <= 31, so lower 32 bits determine exact order"
+    )]
+    let low_bits = |idx: u32| (*slots[idx as usize].borrow()).into().abs().to_bits() as u32;
+
+    if run.len() == 2 {
+        if low_bits(run[0].1) > low_bits(run[1].1) {
+            run.swap(0, 1);
+        }
+        return;
+    }
+
+    let mut prev = low_bits(run[0].1);
+    run[0].0 = prev;
+    let mut sorted = true;
+    for entry in &mut run[1..] {
+        let low = low_bits(entry.1);
+        entry.0 = low;
+        sorted &= prev <= low;
+        prev = low;
+    }
+    if sorted {
+        return;
+    }
+    if run.len() <= STACK_LIMIT {
+        // Original index `idx` preserves stability without allocating a merge buffer.
+        run.sort_unstable_by_key(|&(low, idx)| (low, idx));
+    } else {
+        // Inline 8-byte `(low32, idx)` radix sort: zero pointer chasing and stable.
+        radsort::sort_by_key(run, |&(low, _)| low);
     }
 }
 
@@ -809,5 +976,120 @@ mod tests {
             [values[0], values[2], values[3], values[4]].map(f32::to_bits),
             [0.5, 0.25, 0.125, 0.75].map(f32::to_bits)
         );
+    }
+
+    #[test]
+    fn apply_sorted_f64_handles_dynamic_key_edge_cases_and_stability() {
+        // 1. All values share the exact same top 32 bits (`shift == 0`) with ties
+        //    in genuinely unsorted order so it exercises `apply_ranking_by_radix_f64_u32`.
+        let base = 0.5_f64.to_bits();
+        let mut same_top: Vec<f64> = (0..700_u64)
+            .map(|i| f64::from_bits(base | (((i / 2) ^ 0x155) * 17)))
+            .collect();
+        let mut expected_ranks = same_top.clone();
+        expected_ranks.sort_by_key(|v| v.abs().to_bits());
+        let mut seen = Vec::new();
+        apply_sorted_slice(&mut same_top, None, |sorted, _| {
+            seen = sorted.to_vec();
+            for (rank, slot) in sorted.iter_mut().enumerate() {
+                *slot = rank as f64;
+            }
+        })
+        .expect("valid same-top32 slice");
+        assert_eq!(
+            seen.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected_ranks
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        // Ties at even/odd adjacent indices must preserve original input order.
+        for pair in same_top.chunks_exact(2) {
+            assert_eq!((pair[0] + 1.0).to_bits(), pair[1].to_bits());
+        }
+
+        // 2. Three narrow intervals: triggers `shift > 0` plus large (> 512),
+        //    medium (3..=512), and 2-element tied runs in `refine_tied_f64_run`.
+        let mut narrow = Vec::new();
+        let base_a = 1e-10_f64.to_bits();
+        let base_b = 0.01_f64.to_bits();
+        let base_c = 0.75_f64.to_bits();
+        for i in (0..600_u64).rev() {
+            narrow.push(f64::from_bits(base_a + (i % 200)));
+        }
+        for i in (0..50_u64).rev() {
+            narrow.push(f64::from_bits(base_b + i));
+        }
+        narrow.push(f64::from_bits(base_c + 2));
+        narrow.push(f64::from_bits(base_c + 1));
+        let mut narrow_iter = narrow.clone();
+        let assign_rank = |sorted: &mut [f64], _| {
+            assert!(sorted.windows(2).all(|w| w[0].to_bits() <= w[1].to_bits()));
+            for (rank, slot) in sorted.iter_mut().enumerate() {
+                *slot = rank as f64;
+            }
+        };
+        apply_sorted_slice(&mut narrow, None, assign_rank).expect("valid narrow slice");
+        apply_sorted_iter(narrow_iter.iter_mut(), None, assign_rank).expect("valid narrow iter");
+        assert_eq!(
+            narrow.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            narrow_iter.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // 3. Subnormals + signed zeros + NaNs (`shift < 31`).
+        let mut subnormals: Vec<f64> = (0..650_u64)
+            .map(|i| match i {
+                0 => -0.0,
+                1 => 0.0,
+                i if i % 11 == 0 => f64::NAN,
+                _ => f64::from_bits(700 - i),
+            })
+            .collect();
+        let mut subnormals_iter = subnormals.clone();
+        let scale_sub = |sorted: &mut [f64], _| {
+            assert!(sorted.windows(2).all(|w| w[0] <= w[1]));
+            for slot in sorted.iter_mut() {
+                if *slot != 0.0 {
+                    *slot = (*slot * 2.0).min(1.0);
+                }
+            }
+        };
+        apply_sorted_slice(&mut subnormals, None, scale_sub).expect("valid subnormal slice");
+        apply_sorted_iter(subnormals_iter.iter_mut(), None, scale_sub)
+            .expect("valid subnormal iter");
+        assert_eq!(subnormals[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(subnormals[1].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(
+            subnormals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            subnormals_iter
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+
+        // 4. All-equal non-NaN values interleaved with NaNs (`diff == 0`).
+        let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+        let mut equal_with_nan = vec![0.25_f64; 600];
+        equal_with_nan[10] = nan;
+        equal_with_nan[300] = nan;
+        apply_sorted_slice(&mut equal_with_nan, None, |sorted, n| {
+            assert_eq!(n, 598);
+            sorted.fill(0.5);
+        })
+        .expect("valid equal-with-nan slice");
+        assert_eq!(equal_with_nan[10].to_bits(), nan.to_bits());
+        assert_eq!(equal_with_nan[300].to_bits(), nan.to_bits());
+        assert_eq!(equal_with_nan[0].to_bits(), 0.5_f64.to_bits());
+
+        let mut zeros_with_nan = vec![0.0_f64; 600];
+        zeros_with_nan[0] = -0.0;
+        zeros_with_nan[5] = nan;
+        apply_sorted_slice(&mut zeros_with_nan, None, |_, _| {
+            unreachable!("all-zero input skips f");
+        })
+        .expect("valid zeros-with-nan slice");
+        assert_eq!(zeros_with_nan[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(zeros_with_nan[1].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(zeros_with_nan[5].to_bits(), nan.to_bits());
     }
 }
