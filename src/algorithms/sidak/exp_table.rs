@@ -73,13 +73,76 @@ const EXP2_TABLE: [(f64, f64); 64] = [
     (1.978_456_026_387_951, 4.038_875_310_927_816_7e-17),
 ];
 
+const INV_LN2_64: f64 = 64.0 / core::f64::consts::LN_2;
+const MAGIC: f64 = 6_755_399_441_055_744.0;
+
 /// Fast table-driven evaluation of `1 - (1 - p)^exp = 1 - exp(exp * ln(1 - p))`
 /// for `0 < p <= 2^-7`, `0.01 <= p * exp <= sidak_saturate::<R>()`, `exp <= 2^53`.
 /// Returns `None` if the Ziv enclosure cannot certify exact rounding.
 #[inline]
 pub(super) fn sidak_exp_table<R: RoundTarget>(p: f64, exp_f: f64) -> Option<f64> {
-    const INV_LN2_64: f64 = 64.0 / core::f64::consts::LN_2;
-    const MAGIC: f64 = 6_755_399_441_055_744.0;
+    if R::TARGET_MANTISSA_BITS <= 24 {
+        #[cold]
+        #[inline(never)]
+        fn fallback<R: RoundTarget>(p: f64, exp_f: f64) -> Option<f64> {
+            sidak_exp_table_f64::<R>(p, exp_f)
+        }
+
+        if let Some(val) = sidak_exp_table_f32::<R>(p, exp_f) {
+            return Some(val);
+        }
+        return fallback::<R>(p, exp_f);
+    }
+    sidak_exp_table_f64::<R>(p, exp_f)
+}
+
+/// Pure `f64` Ziv fast path for `f32` targets (29 guard bits over 24-bit `f32`).
+/// Certifies inputs whose Ziv enclosure stays clear of `f32` midpoints and
+/// returns `None` near midpoints so callers fall back to `TwoFloat`.
+#[inline]
+fn sidak_exp_table_f32<R: RoundTarget>(p: f64, exp_f: f64) -> Option<f64> {
+    // 1. Degree-7 `-ln(1 - p)` via Estrin's scheme (truncation < 2^-51.9 * p, rounding < 8u).
+    let p2 = p * p;
+    let neg_ln = p
+        * ((1.0 + 0.5 * p)
+            + p2 * ((1.0 / 3.0 + 0.25 * p) + p2 * ((0.2 + (1.0 / 6.0) * p) + (1.0 / 7.0) * p2)));
+
+    // 2. `arg = exp * ln(1 - p) in [-17.7, -0.01]`.
+    let arg = -(exp_f * neg_ln);
+
+    // 3. Range reduction: `arg = step * (ln(2)/64) + rem`, `|rem| <= ln(2)/128`.
+    let step_f = (arg * INV_LN2_64 + MAGIC) - MAGIC;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "arg is in [-18, 0], so |step| < 1700 fits in i32"
+    )]
+    let step = step_f as i32;
+    let rem = (arg - step_f * LN2_OVER_64_HI) - step_f * LN2_OVER_64_LO;
+
+    // 4. Degree-5 `expm1(rem)` via Estrin's scheme (truncation < 2^-54.4 < 0.4u).
+    let r2 = rem * rem;
+    let expm1 = rem + r2 * ((0.5 + (1.0 / 6.0) * rem) + r2 * (1.0 / 24.0 + (1.0 / 120.0) * rem));
+
+    // 5. Reconstruct `comp = 2^exp2 * 2^(idx/64) * (1 + expm1(rem))`.
+    #[expect(clippy::cast_sign_loss, reason = "step & 63 is always in 0..64")]
+    let idx = (step & 63) as usize;
+    let exp2 = step >> 6;
+    let t_hi = EXP2_TABLE[idx].0;
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "arg >= -18 guarantees exp2 >= -26, so 1023 + exp2 >= 997"
+    )]
+    let scale_2m = f64::from_bits(((1023 + exp2) as u64) << 52);
+    let comp = (t_hi + t_hi * expm1) * scale_2m;
+
+    // 6. Ziv certification for `1 - comp` with generous 4x safety factor.
+    let adjusted = 1.0 - comp;
+    let margin = comp * ((32.0 * (-arg) + 32.0) * f64::EPSILON) + adjusted * (4.0 * f64::EPSILON);
+    R::ziv_enclose(adjusted, 0.0, margin)
+}
+
+#[inline]
+fn sidak_exp_table_f64<R: RoundTarget>(p: f64, exp_f: f64) -> Option<f64> {
     const ERR_Z_SCALE: f64 = f64::from_bits(((1023 - 63) as u64) << 52);
     const ERR_EXP_SCALE: f64 = f64::from_bits(((1023 - 69) as u64) << 52);
 
@@ -144,4 +207,59 @@ pub(super) fn sidak_exp_table<R: RoundTarget>(p: f64, exp_f: f64) -> Option<f64>
     let margin = comp.hi() * (mag.hi() * ERR_Z_SCALE + ERR_EXP_SCALE)
         + adjusted.hi() * (16.0 * f64::EPSILON * f64::EPSILON);
     R::ziv_enclose(adjusted.hi(), adjusted.lo(), margin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sidak_exp_table, sidak_exp_table_f32};
+    use crate::algorithms::sidak::exact::sidak_exact_ziv;
+    use crate::numeric::RoundF32;
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "round certified f64 intermediates to final f32 outputs for comparison"
+    )]
+    fn sidak_exp_table_f32_matches_exact_across_table_range() {
+        let cases: &[(f32, usize)] = &[
+            (1e-7, 100_000),      // product ≈ 0.01 (lower boundary)
+            (1e-5, 100_000),      // product ≈ 1.0
+            (1.7e-4, 100_000),    // product ≈ 17.0 (near f32 saturation)
+            (0.007_812_5, 1_000), // p == 2^-7 (upper p boundary)
+            (3.125e-5, 50_000),   // product ≈ 1.56
+        ];
+
+        for &(p32, exp) in cases {
+            let p = f64::from(p32);
+            let want = sidak_exact_ziv::<RoundF32>(p, exp) as f32;
+            let got = sidak_exp_table::<RoundF32>(p, exp as f64)
+                .expect("table path certifies concrete f32 input") as f32;
+            assert_eq!(got.to_bits(), want.to_bits(), "p={p32:e}, exp={exp}");
+
+            let fast = sidak_exp_table_f32::<RoundF32>(p, exp as f64)
+                .expect("f32 fast path certifies concrete non-midpoint input")
+                as f32;
+            assert_eq!(
+                fast.to_bits(),
+                want.to_bits(),
+                "f32 fast path p={p32:e}, exp={exp}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "round certified f64 intermediates to final f32 outputs for comparison"
+    )]
+    fn sidak_exp_table_f32_falls_back_to_two_float_near_midpoint() {
+        let p = f64::from(f32::from_bits(0x3424_2a79));
+        let exp = 65_536_usize;
+        assert_eq!(sidak_exp_table_f32::<RoundF32>(p, exp as f64), None);
+
+        let want = sidak_exact_ziv::<RoundF32>(p, exp) as f32;
+        let got = sidak_exp_table::<RoundF32>(p, exp as f64)
+            .expect("TwoFloat fallback certifies near-midpoint f32 input") as f32;
+        assert_eq!(got.to_bits(), want.to_bits());
+    }
 }

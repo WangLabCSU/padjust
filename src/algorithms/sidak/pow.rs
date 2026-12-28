@@ -10,6 +10,43 @@ const SPLIT: f64 = ((1_u64 << f64::MANTISSA_DIGITS.div_ceil(2)) + 1) as f64;
 /// `NORMAL_SAFE <= p * exp < 0.01` and `9 <= exp <= 2^53`.
 #[inline]
 pub(super) fn sidak_taylor_small<R: RoundTarget>(p: f64, exp_f: f64, product: f64) -> Option<f64> {
+    if R::TARGET_MANTISSA_BITS <= 24 {
+        #[cold]
+        #[inline(never)]
+        fn fallback<R: RoundTarget>(p: f64, exp_f: f64, product: f64) -> Option<f64> {
+            sidak_taylor_small_f64::<R>(p, exp_f, product)
+        }
+
+        if let Some(val) = sidak_taylor_small_f32::<R>(p, exp_f, product) {
+            return Some(val);
+        }
+        return fallback::<R>(p, exp_f, product);
+    }
+    sidak_taylor_small_f64::<R>(p, exp_f, product)
+}
+
+/// Pure `f64` alternating binomial-series Ziv fast path for `f32` targets.
+#[inline]
+fn sidak_taylor_small_f32<R: RoundTarget>(p: f64, exp_f: f64, product: f64) -> Option<f64> {
+    let t1 = product;
+    let t2 = 0.5 * ((exp_f - 1.0) * p) * t1;
+    let t3 = ((exp_f - 2.0) * p) * (1.0 / 3.0) * t2;
+    if product < 1e-4 {
+        // Strictly alternating series: `0 < t4 < 0.25 * product * t3`.
+        let corr = -t2 + t3;
+        let margin = 16.0 * f64::EPSILON * t1 + 0.25 * product * t3;
+        return R::ziv_enclose(t1, corr, margin);
+    }
+    let t4 = ((exp_f - 3.0) * p) * 0.25 * t3;
+    let t5 = ((exp_f - 4.0) * p) * 0.2 * t4;
+    let t6 = ((exp_f - 5.0) * p) * (1.0 / 6.0) * t5;
+    let corr = (-t2 + (t3 - t4)) + (t5 - t6);
+    let margin = 16.0 * f64::EPSILON * t1 + 0.25 * product * t6;
+    R::ziv_enclose(t1, corr, margin)
+}
+
+#[inline]
+fn sidak_taylor_small_f64<R: RoundTarget>(p: f64, exp_f: f64, product: f64) -> Option<f64> {
     let t1 = TwoFloat::new_mul_with_fma(p, exp_f);
     if product < 1e-6 {
         let t2 = 0.5 * ((exp_f - 1.0) * p) * product;
@@ -120,4 +157,63 @@ pub(super) fn sidak_direct_loop<R: RoundTarget>(p: f64, exp: usize) -> f64 {
     let margin = adjusted.hi() * (64.0 * f64::from(usize::BITS) * f64::EPSILON * f64::EPSILON);
     R::ziv_enclose(adjusted.hi(), adjusted.lo(), margin)
         .unwrap_or_else(|| sidak_exact_ziv::<R>(p, exp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sidak_taylor_small, sidak_taylor_small_f32};
+    use crate::algorithms::sidak::exact::sidak_exact_ziv;
+    use crate::numeric::RoundF32;
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "round certified f64 intermediates to final f32 outputs for comparison"
+    )]
+    fn sidak_taylor_small_f32_matches_exact_across_taylor_range() {
+        let cases: &[(f32, usize)] = &[
+            (1e-10, 100_000), // product ≈ 1e-5 (< 1e-4 branch)
+            (5e-10, 100_000), // product ≈ 5e-5 (< 1e-4 branch)
+            (1e-9, 100_000),  // product ≈ 1e-4 (near branch boundary)
+            (5e-8, 100_000),  // product ≈ 0.005 ([1e-4, 0.01) branch)
+            (9e-8, 100_000),  // product ≈ 0.009 (near upper boundary)
+        ];
+
+        for &(p32, exp) in cases {
+            let p = f64::from(p32);
+            let exp_f = exp as f64;
+            let product = p * exp_f;
+            let want = sidak_exact_ziv::<RoundF32>(p, exp) as f32;
+            let got = sidak_taylor_small::<RoundF32>(p, exp_f, product)
+                .expect("taylor path certifies concrete f32 input") as f32;
+            assert_eq!(got.to_bits(), want.to_bits(), "p={p32:e}, exp={exp}");
+
+            let fast = sidak_taylor_small_f32::<RoundF32>(p, exp_f, product)
+                .expect("f32 taylor fast path certifies concrete non-midpoint input")
+                as f32;
+            assert_eq!(
+                fast.to_bits(),
+                want.to_bits(),
+                "f32 taylor fast path p={p32:e}, exp={exp}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "round certified f64 intermediates to final f32 outputs for comparison"
+    )]
+    fn sidak_taylor_small_f32_falls_back_to_two_float_near_midpoint() {
+        let p = f64::from(f32::from_bits(0x3174_cc09));
+        let exp = 65_536_usize;
+        let exp_f = exp as f64;
+        let product = p * exp_f;
+        assert_eq!(sidak_taylor_small_f32::<RoundF32>(p, exp_f, product), None);
+
+        let want = sidak_exact_ziv::<RoundF32>(p, exp) as f32;
+        let got = sidak_taylor_small::<RoundF32>(p, exp_f, product)
+            .expect("TwoFloat fallback certifies near-midpoint f32 input") as f32;
+        assert_eq!(got.to_bits(), want.to_bits());
+    }
 }
