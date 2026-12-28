@@ -1,6 +1,8 @@
 use alloc::vec::Vec;
 
-use crate::{Error, Float};
+use crate::Error;
+
+use super::Float;
 
 /// Element count per block in the `all_valid` slice validation fast path
 /// (`16 KiB` for `f64`, `8 KiB` for `f32`): stays inside L1d across CPUs while
@@ -68,32 +70,16 @@ fn validate_slice_slow<T: Float>(p: &[T], base_index: usize) -> Result<usize, Er
         unreachable!("called only when slice contains an out-of-range p-value")
     }
 
-    let mut n_non_nan = 0_usize;
     let mut has_invalid = false;
-    // Match the SIMD accumulator width to the float lane width (`u32` for `f32`,
-    // `usize` for `f64`) to avoid per-element widening or packing across ISAs.
     // Ordered comparisons return `false` for `NaN`, so for `ge = v >= 0.0` and
     // `le = v <= 1.0`: `[0, 1]` -> `(true, true)`, `NaN` -> `(false, false)`,
     // and out-of-range (including `±inf`) -> `ge ^ le == true`.
-    if core::mem::size_of::<T>() == core::mem::size_of::<u32>() {
-        for chunk in p.chunks(1 << 20) {
-            let mut chunk_non_nan = 0_u32;
-            for &value in chunk {
-                let ge = value >= T::ZERO;
-                let le = value <= T::ONE;
-                has_invalid |= ge ^ le;
-                chunk_non_nan += u32::from(ge && le);
-            }
-            n_non_nan += chunk_non_nan as usize;
-        }
-    } else {
-        for &value in p {
-            let ge = value >= T::ZERO;
-            let le = value <= T::ONE;
-            has_invalid |= ge ^ le;
-            n_non_nan += usize::from(ge && le);
-        }
-    }
+    let n_non_nan = T::count_slice(p, |value| {
+        let ge = value >= T::ZERO;
+        let le = value <= T::ONE;
+        has_invalid |= ge ^ le;
+        ge && le
+    });
     if has_invalid {
         return Err(first_invalid_p_value(p, base_index));
     }

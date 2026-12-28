@@ -51,8 +51,14 @@ fn hochberg_subnormal_prefix<R: RoundTarget>(
     mut running_min: f64,
 ) {
     for (step, slot) in sorted.iter_mut().rev().enumerate() {
+        let p = *slot;
+        if p == 0.0 {
+            // `sorted` is ascending, so all remaining entries are already `±0.0`;
+            // stopping here preserves each zero's original sign bit.
+            break;
+        }
         if running_min > 0.0_f64 {
-            let scaled = round_mul_usize(*slot, base + step, R::TIE);
+            let scaled = round_mul_usize(p, base + step, R::TIE);
             running_min = min_non_nan(running_min, scaled);
         }
         *slot = running_min;

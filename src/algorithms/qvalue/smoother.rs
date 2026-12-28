@@ -113,20 +113,21 @@ fn qvalue_smoother_exact_loop<R: RoundTarget>(
     let mut running_min = clamp_one(round_big_ratio(&num, &den.mul_u64(n as u64), exp, R::TIE));
     let lp = sorted.len();
     for (step, slot) in sorted.iter_mut().rev().enumerate() {
+        let p = *slot;
+        if p == 0.0 {
+            // `sorted` is ascending, so all remaining entries are already `±0.0`;
+            // stopping here preserves each zero's original sign bit.
+            break;
+        }
         if running_min > 0.0_f64 {
             let rank = lp - step;
-            let p = *slot;
-            let candidate = if p == 0.0 {
-                p
-            } else {
-                let (mp, ep) = decompose_pos(p);
-                round_big_ratio(
-                    &num.mul_u64(mp),
-                    &den.mul_u64(rank as u64),
-                    exp + ep,
-                    R::TIE,
-                )
-            };
+            let (mp, ep) = decompose_pos(p);
+            let candidate = round_big_ratio(
+                &num.mul_u64(mp),
+                &den.mul_u64(rank as u64),
+                exp + ep,
+                R::TIE,
+            );
             running_min = min_non_nan(running_min, clamp_one(candidate));
         }
         *slot = running_min;

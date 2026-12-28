@@ -1,15 +1,18 @@
+mod float;
+mod sealed;
 mod sort;
 mod validate;
 
 use alloc::vec::Vec;
 
-use crate::{Error, Float};
+use crate::Error;
 
 use self::validate::{
     Order, check_slice_with_order, collect_iter, resolve_n, slots_order, validate_iter,
     validate_slice,
 };
 
+pub use self::float::Float;
 pub(crate) use self::sort::Sorted;
 
 /// Read-only view of validated p-value storage.
@@ -34,32 +37,6 @@ pub(crate) enum Storage<'a, T> {
     Slots(Vec<&'a mut T>),
 }
 
-/// Validates a read-only slice and `explicit_n` without allocating, returning `(m, n)`.
-#[inline]
-pub(crate) fn check_slice<T: Float>(
-    p: &[T],
-    explicit_n: Option<usize>,
-) -> Result<(usize, usize), Error> {
-    let m = validate_slice(p)?;
-    let n = resolve_n(explicit_n, m)?;
-    Ok((m, n))
-}
-
-/// Validates an iterator and `explicit_n` without collecting elements, returning `(m, n)`.
-#[inline]
-pub(crate) fn check_iter<'a, T, I>(
-    iter: I,
-    explicit_n: Option<usize>,
-) -> Result<(usize, usize), Error>
-where
-    T: Float + 'a,
-    I: Iterator<Item = &'a mut T>,
-{
-    let m = validate_iter(iter.map(|slot| *slot))?;
-    let n = resolve_n(explicit_n, m)?;
-    Ok((m, n))
-}
-
 /// Validated p-values for element-wise algorithms that do not inspect order.
 pub(crate) struct PValues<'a, T> {
     storage: RawStorage<'a, T>,
@@ -67,16 +44,36 @@ pub(crate) struct PValues<'a, T> {
     n: usize,
 }
 
+#[derive(Debug)]
 enum RawStorage<'a, T> {
     Slice(&'a mut [T]),
     Slots(Vec<&'a mut T>),
 }
 
 impl<'a, T: Float> PValues<'a, T> {
+    /// Validates a read-only slice and `explicit_n` without allocating, returning `(m, n)`.
+    #[inline]
+    pub(crate) fn check_slice(p: &[T], explicit_n: Option<usize>) -> Result<(usize, usize), Error> {
+        let m = validate_slice(p)?;
+        let n = resolve_n(explicit_n, m)?;
+        Ok((m, n))
+    }
+
+    /// Validates an iterator and `explicit_n` without collecting elements, returning `(m, n)`.
+    #[inline]
+    pub(crate) fn check_iter<I>(iter: I, explicit_n: Option<usize>) -> Result<(usize, usize), Error>
+    where
+        I: Iterator<Item = &'a mut T>,
+    {
+        let m = validate_iter(iter.map(|slot| *slot))?;
+        let n = resolve_n(explicit_n, m)?;
+        Ok((m, n))
+    }
+
     /// Validates a mutable slice using the 2-compare fast path without order detection.
     #[inline]
     pub(crate) fn try_from_slice(p: &'a mut [T], explicit_n: Option<usize>) -> Result<Self, Error> {
-        let (m, n) = check_slice(p, explicit_n)?;
+        let (m, n) = Self::check_slice(p, explicit_n)?;
         Ok(Self {
             storage: RawStorage::Slice(p),
             m,
@@ -119,7 +116,7 @@ impl<'a, T: Float> PValues<'a, T> {
     }
 
     #[inline]
-    fn storage(&self) -> StorageRef<'a, '_, T> {
+    pub(crate) fn storage(&self) -> StorageRef<'a, '_, T> {
         match &self.storage {
             RawStorage::Slice(slice) if self.m == slice.len() => StorageRef::DenseSlice(slice),
             RawStorage::Slice(slice) => StorageRef::SparseSlice(slice),
@@ -236,8 +233,14 @@ mod tests {
 
     #[test]
     fn check_slice_counts_only_non_nan_values_toward_the_minimum_count() {
-        assert_eq!(check_slice(&[0.25_f64, f64::NAN, 0.5], Some(2)), Ok((2, 2)));
-        assert_eq!(check_slice(&[0.25_f64, f64::NAN, 0.5], Some(5)), Ok((2, 5)));
+        assert_eq!(
+            PValues::check_slice(&[0.25_f64, f64::NAN, 0.5], Some(2)),
+            Ok((2, 2))
+        );
+        assert_eq!(
+            PValues::check_slice(&[0.25_f64, f64::NAN, 0.5], Some(5)),
+            Ok((2, 5))
+        );
     }
 
     #[test]
@@ -251,7 +254,7 @@ mod tests {
         ];
         let orig = p.map(f64::to_bits);
 
-        assert_eq!(check_iter(p.iter_mut(), None), Ok((4, 4)));
+        assert_eq!(PValues::check_iter(p.iter_mut(), None), Ok((4, 4)));
         assert_eq!(p.map(f64::to_bits), orig);
     }
 

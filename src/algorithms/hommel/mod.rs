@@ -149,6 +149,11 @@ fn hommel_exact_hull<const LARGE: bool, const SUBNORMAL: bool, R: RoundTarget>(
     let mut suffix_dirty = false;
     for slot in sorted.iter_mut() {
         let val = *slot;
+        if val == 0.0 {
+            // Zero p-values always adjust to zero; leaving `*slot` untouched
+            // preserves each zero's original sign bit.
+            continue;
+        }
         let val_work = if SUBNORMAL { lift_subnormal(val) } else { val };
         while suffix_start > 0 {
             let idx = suffix_start - 1;

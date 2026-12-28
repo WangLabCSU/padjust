@@ -1,20 +1,22 @@
 use alloc::vec::Vec;
-use core::borrow::BorrowMut;
+use core::borrow::Borrow;
 
-use crate::Float;
-
-use super::RawStorage;
+use super::sealed::RadixOrder;
 use super::validate::Order;
+use super::{Float, RawStorage};
 
 /// Small inputs use an unstable index sort instead of radix sorting.
-const SMALL_SORT_LIMIT: usize = 512;
+pub(super) const SMALL_SORT_LIMIT: usize = 512;
 
 /// Ascending-sorted `f64` view of finite p-values that automatically writes
 /// modified values back into the original storage when dropped.
-pub(crate) struct Sorted<'a, T: Float> {
+#[derive(Debug)]
+#[allow(unreachable_pub)] // Required to be `pub` by `Sealed::sorted_from_*`; Rust 1.85–1.86 warns `unreachable_pub`.
+pub struct Sorted<'a, T: Float> {
     buf: SortedBuf<'a, T>,
 }
 
+#[derive(Debug)]
 enum SortedBuf<'a, T> {
     /// Ascending `f64` slice: mutated directly in place.
     InPlace(&'a mut [f64]),
@@ -23,40 +25,95 @@ enum SortedBuf<'a, T> {
     /// swaps the caller's own elements rather than a pointer array, `Drop`
     /// must reverse the slice back to restore every element's original index.
     Reversed(&'a mut [f64]),
-    /// Owned `f64` values written back to `target` on `Drop`.
+    /// Owned `f64` values written back according to `policy` on `Drop`.
     Owned {
         values: Vec<f64>,
-        target: WriteBack<'a, T>,
+        policy: WritePolicy<'a, T>,
     },
 }
 
-enum WriteBack<'a, T> {
-    /// `RawStorage` is already in ascending order (`Slice` or `Slots`, no `NaN`s).
+#[derive(Debug)]
+enum WritePolicy<'a, T> {
+    /// Storage already in ascending order (`Slice` or `Slots`, no `NaN`s).
     Sequential(RawStorage<'a, T>),
     /// Descending `f32` slice left in its original order: values were widened
     /// in reverse (`iter().rev()`) and are written back via `iter_mut().rev()`,
     /// avoiding any in-place slice reversal.
     ReversedSlice(&'a mut [T]),
-    /// Small unsorted storage with `usize` index permutation (`m <= SMALL_SORT_LIMIT`).
+    /// Slice containing `NaN`s where all finite entries are written sequentially.
+    SparseSlice(&'a mut [T]),
+    /// Small unsorted storage written by `usize` index permutation (`m <= SMALL_SORT_LIMIT`).
     Indexed {
         storage: RawStorage<'a, T>,
         order: Vec<usize>,
     },
-    /// Radix-sorted `f32` storage with `(T, u32)` pairs.
-    F32Pairs {
-        storage: RawStorage<'a, T>,
-        order: Vec<(T, u32)>,
-    },
-    /// Radix-sorted `f64` storage with `(u32, u32)` pairs.
-    U32Pairs {
+    /// Radix-sorted storage written by `(key_or_bits, original_idx)` pairs.
+    Radix {
         storage: RawStorage<'a, T>,
         order: Vec<(u32, u32)>,
     },
-    /// Slice where all non-`NaN` elements share the same magnitude (`diff == 0`).
-    UniformSlice(&'a mut [T]),
+}
+
+impl<T: Float> WritePolicy<'_, T> {
+    fn write_back(&mut self, values: &[f64]) {
+        #[inline]
+        fn scatter<T: Float>(
+            storage: &mut RawStorage<'_, T>,
+            indices: impl Iterator<Item = usize>,
+            values: &[f64],
+        ) {
+            match storage {
+                RawStorage::Slice(slice) => {
+                    for (i, &value) in indices.zip(values.iter()) {
+                        slice[i] = T::from_f64(value);
+                    }
+                }
+                RawStorage::Slots(slots) => {
+                    for (i, &value) in indices.zip(values.iter()) {
+                        *slots[i] = T::from_f64(value);
+                    }
+                }
+            }
+        }
+
+        match self {
+            Self::Sequential(RawStorage::Slice(slice)) => {
+                for (slot, &value) in slice.iter_mut().zip(values.iter()) {
+                    *slot = T::from_f64(value);
+                }
+            }
+            Self::Sequential(RawStorage::Slots(slots)) => {
+                for (slot, &value) in slots.iter_mut().zip(values.iter()) {
+                    **slot = T::from_f64(value);
+                }
+            }
+            Self::ReversedSlice(slice) => {
+                for (slot, &value) in slice.iter_mut().rev().zip(values.iter()) {
+                    *slot = T::from_f64(value);
+                }
+            }
+            Self::SparseSlice(slice) => {
+                let mut out = values.iter().copied();
+                for slot in slice.iter_mut() {
+                    if !slot.is_nan() {
+                        if let Some(value) = out.next() {
+                            *slot = T::from_f64(value);
+                        }
+                    }
+                }
+            }
+            Self::Indexed { storage, order } => {
+                scatter(storage, order.iter().copied(), values);
+            }
+            Self::Radix { storage, order } => {
+                scatter(storage, order.iter().map(|&(_, i)| i as usize), values);
+            }
+        }
+    }
 }
 
 impl<'a, T: Float> Sorted<'a, T> {
+    #[inline]
     pub(super) fn from_storage(storage: RawStorage<'a, T>, m: usize, order: Order) -> Option<Self> {
         if m == 0 {
             return None;
@@ -64,6 +121,26 @@ impl<'a, T: Float> Sorted<'a, T> {
         match storage {
             RawStorage::Slice(p) => sort_slice(p, m, order),
             RawStorage::Slots(slots) => sort_slots(slots, order),
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_vec_slice(values: Vec<f64>, target: &'a mut [T]) -> Self {
+        Self {
+            buf: SortedBuf::Owned {
+                values,
+                policy: WritePolicy::Sequential(RawStorage::Slice(target)),
+            },
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_vec_reversed_slice(values: Vec<f64>, target: &'a mut [T]) -> Self {
+        Self {
+            buf: SortedBuf::Owned {
+                values,
+                policy: WritePolicy::ReversedSlice(target),
+            },
         }
     }
 
@@ -77,74 +154,28 @@ impl<'a, T: Float> Sorted<'a, T> {
     }
 }
 
+impl<'a> Sorted<'a, f64> {
+    #[inline]
+    pub(super) fn in_place(values: &'a mut [f64]) -> Self {
+        Self {
+            buf: SortedBuf::InPlace(values),
+        }
+    }
+
+    #[inline]
+    pub(super) fn reversed(values: &'a mut [f64]) -> Self {
+        Self {
+            buf: SortedBuf::Reversed(values),
+        }
+    }
+}
+
 impl<T: Float> Drop for Sorted<'_, T> {
     fn drop(&mut self) {
         match &mut self.buf {
             SortedBuf::InPlace(_) => {}
             SortedBuf::Reversed(values) => values.reverse(),
-            SortedBuf::Owned { values, target } => match target {
-                WriteBack::Sequential(RawStorage::Slice(slice)) => {
-                    for (slot, &value) in slice.iter_mut().zip(values.iter()) {
-                        *slot = T::from_f64(value);
-                    }
-                }
-                WriteBack::Sequential(RawStorage::Slots(slots)) => {
-                    for (slot, &value) in slots.iter_mut().zip(values.iter()) {
-                        **slot = T::from_f64(value);
-                    }
-                }
-                WriteBack::ReversedSlice(slice) => {
-                    for (slot, &value) in slice.iter_mut().rev().zip(values.iter()) {
-                        *slot = T::from_f64(value);
-                    }
-                }
-                WriteBack::Indexed { storage, order } => match storage {
-                    RawStorage::Slice(slice) => {
-                        for (&i, &value) in order.iter().zip(values.iter()) {
-                            slice[i] = T::from_f64(value);
-                        }
-                    }
-                    RawStorage::Slots(slots) => {
-                        for (&i, &value) in order.iter().zip(values.iter()) {
-                            *slots[i] = T::from_f64(value);
-                        }
-                    }
-                },
-                WriteBack::F32Pairs { storage, order } => match storage {
-                    RawStorage::Slice(slice) => {
-                        for (&(_, i), &value) in order.iter().zip(values.iter()) {
-                            slice[i as usize] = T::from_f64(value);
-                        }
-                    }
-                    RawStorage::Slots(slots) => {
-                        for (&(_, i), &value) in order.iter().zip(values.iter()) {
-                            *slots[i as usize] = T::from_f64(value);
-                        }
-                    }
-                },
-                WriteBack::U32Pairs { storage, order } => match storage {
-                    RawStorage::Slice(slice) => {
-                        for (&(_, i), &value) in order.iter().zip(values.iter()) {
-                            slice[i as usize] = T::from_f64(value);
-                        }
-                    }
-                    RawStorage::Slots(slots) => {
-                        for (&(_, i), &value) in order.iter().zip(values.iter()) {
-                            *slots[i as usize] = T::from_f64(value);
-                        }
-                    }
-                },
-                WriteBack::UniformSlice(slice) => {
-                    let mut out = values.iter().copied();
-                    for slot in slice.iter_mut() {
-                        if !slot.is_nan() {
-                            if let Some(value) = out.next() {
-                                *slot = T::from_f64(value);
-                            }
-                        }
-                    }
-                }
-            },
+            SortedBuf::Owned { values, policy } => policy.write_back(values),
         }
     }
 }
@@ -157,55 +188,19 @@ fn sort_slice<'a, T: Float>(p: &'a mut [T], m: usize, order: Order) -> Option<So
             if p.last().is_none_or(|&last| last == T::ZERO) {
                 return None;
             }
-            if core::mem::size_of::<T>() == core::mem::size_of::<f64>() {
-                let values = T::as_f64_slice_mut(p)?;
-                Some(Sorted {
-                    buf: SortedBuf::InPlace(values),
-                })
-            } else {
-                let values: Vec<f64> = p.iter().map(|&v| v.into()).collect();
-                Some(Sorted {
-                    buf: SortedBuf::Owned {
-                        values,
-                        target: WriteBack::Sequential(RawStorage::Slice(p)),
-                    },
-                })
-            }
+            Some(T::sorted_from_ascending(p))
         }
         Order::Descending => {
             // Descending non-negative values have their maximum at index 0.
             if p.first().is_none_or(|&first| first == T::ZERO) {
                 return None;
             }
-            if core::mem::size_of::<T>() == core::mem::size_of::<f64>() {
-                // Reverse the `f64` slice in place so the algorithm mutates the
-                // caller's buffer directly without allocating a pointer array;
-                // `SortedBuf::Reversed`'s `Drop` reverses it back to original indices.
-                p.reverse();
-                let values = T::as_f64_slice_mut(p)?;
-                Some(Sorted {
-                    buf: SortedBuf::Reversed(values),
-                })
-            } else {
-                // `f32` already copies into `Vec<f64>`, so read and write back in
-                // reverse order without reversing `p` at all.
-                let values: Vec<f64> = p.iter().rev().map(|&v| v.into()).collect();
-                Some(Sorted {
-                    buf: SortedBuf::Owned {
-                        values,
-                        target: WriteBack::ReversedSlice(p),
-                    },
-                })
-            }
+            Some(T::sorted_from_descending(p))
         }
         Order::Unsorted if m <= SMALL_SORT_LIMIT => sort_small(RawStorage::Slice(p), m),
         Order::Unsorted => {
             if u32::try_from(p.len()).is_ok() {
-                if core::mem::size_of::<T>() == core::mem::size_of::<u32>() {
-                    sort_radix_f32(RawStorage::Slice(p), m)
-                } else {
-                    sort_radix_f64(RawStorage::Slice(p), m)
-                }
+                sort_radix(RawStorage::Slice(p), m)
             } else {
                 let mut refs: Vec<&'a mut T> = if m == p.len() {
                     p.iter_mut().collect()
@@ -240,11 +235,7 @@ fn sort_slots<T: Float>(mut slots: Vec<&mut T>, order: Order) -> Option<Sorted<'
         Order::Unsorted => {
             let m = slots.len();
             if u32::try_from(m).is_ok() {
-                if core::mem::size_of::<T>() == core::mem::size_of::<u32>() {
-                    sort_radix_f32(RawStorage::Slots(slots), m)
-                } else {
-                    sort_radix_f64(RawStorage::Slots(slots), m)
-                }
+                sort_radix(RawStorage::Slots(slots), m)
             } else {
                 // Sort the collected `&mut T` references directly (8 bytes/element on
                 // 64-bit targets) instead of allocating 16-byte `(f64, u32)` pairs.
@@ -263,7 +254,7 @@ fn from_ordered_slots<T: Float>(slots: Vec<&mut T>) -> Option<Sorted<'_, T>> {
     Some(Sorted {
         buf: SortedBuf::Owned {
             values,
-            target: WriteBack::Sequential(RawStorage::Slots(slots)),
+            policy: WritePolicy::Sequential(RawStorage::Slots(slots)),
         },
     })
 }
@@ -279,13 +270,13 @@ fn sort_small<T: Float>(storage: RawStorage<'_, T>, m: usize) -> Option<Sorted<'
     Some(Sorted {
         buf: SortedBuf::Owned {
             values,
-            target: WriteBack::Indexed { storage, order },
+            policy: WritePolicy::Indexed { storage, order },
         },
     })
 }
 
 /// Keep the original position so ties, including signed zeros, retain input order.
-fn sort_indices<T: Float, S: BorrowMut<T>>(slots: &[S], m: usize) -> (Vec<usize>, Vec<f64>) {
+fn sort_indices<T: Float, S: Borrow<T>>(slots: &[S], m: usize) -> (Vec<usize>, Vec<f64>) {
     let mut order = Vec::with_capacity(m);
     order.extend(
         slots
@@ -299,251 +290,32 @@ fn sort_indices<T: Float, S: BorrowMut<T>>(slots: &[S], m: usize) -> (Vec<usize>
     (order, values)
 }
 
-fn sort_radix_f32<T: Float>(storage: RawStorage<'_, T>, m: usize) -> Option<Sorted<'_, T>> {
-    let order = match &storage {
-        RawStorage::Slice(slice) => radix_order_f32::<T, _>(slice, m),
-        RawStorage::Slots(slots) => radix_order_f32::<T, _>(slots, m),
-    };
-    if order.last().is_none_or(|&(value, _)| value == T::ZERO) {
-        return None;
-    }
-    let values: Vec<f64> = order.iter().map(|&(value, _)| value.into()).collect();
-    Some(Sorted {
-        buf: SortedBuf::Owned {
-            values,
-            target: WriteBack::F32Pairs { storage, order },
-        },
-    })
-}
-
-fn radix_order_f32<T: Float, S: BorrowMut<T>>(slots: &[S], m: usize) -> Vec<(T, u32)> {
-    let mut order: Vec<(T, u32)> = if m == slots.len() {
-        // Use `enumerate()` rather than `zip(0_u32..)` so the iterator stays
-        // `TrustedLen` and `collect()` writes directly without per-element growth checks.
-        slots
-            .iter()
-            .enumerate()
-            .map(|(i, slot)| {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "caller verified slots.len() fits in u32"
-                )]
-                (*slot.borrow(), i as u32)
-            })
-            .collect()
-    } else {
-        // Branchless `NaN` compaction: `.filter(|p| !p.is_nan())` branches per
-        // element and incurs heavy branch-misprediction penalties on random
-        // `NaN`s (~10%–50%). Writing every element unconditionally and advancing
-        // `out` only on non-`NaN` avoids branches; the extra `+ 1` slot absorbs
-        // any trailing `NaN`s written once `out == m` and is dropped by `truncate`.
-        // `zip(0_u32..)` avoids `i as u32` truncation casts since this manual
-        // loop does not need `TrustedLen`.
-        let mut buf = alloc::vec![(T::ZERO, 0_u32); m + 1];
-        let mut out = 0_usize;
-        for (slot, i) in slots.iter().zip(0_u32..) {
-            let value = *slot.borrow();
-            buf[out] = (value, i);
-            out += usize::from(!value.is_nan());
-        }
-        debug_assert_eq!(out, m);
-        buf.truncate(m);
-        buf
-    };
-
-    // Validated p-values are nonnegative. Using the magnitude as the key
-    // makes -0 and +0 tie without changing their original bits.
-    radsort::sort_by_key(&mut order, |(value, _)| value.abs().to_bits());
-    order
-}
-
-enum RadixF64 {
-    AllZero,
-    Uniform(f64),
-    Sorted {
-        order: Vec<(u32, u32)>,
-        values: Vec<f64>,
-    },
-}
-
-fn sort_radix_f64<T: Float>(storage: RawStorage<'_, T>, m: usize) -> Option<Sorted<'_, T>> {
+fn sort_radix<T: Float>(storage: RawStorage<'_, T>, m: usize) -> Option<Sorted<'_, T>> {
     let outcome = match &storage {
-        RawStorage::Slice(slice) => radix_order_f64::<T, _>(slice, m),
-        RawStorage::Slots(slots) => radix_order_f64::<T, _>(slots, m),
+        RawStorage::Slice(slice) => T::radix_order(slice, m),
+        RawStorage::Slots(slots) => T::radix_order(slots, m),
     };
     match outcome {
-        RadixF64::AllZero => None,
-        RadixF64::Uniform(value) => {
+        RadixOrder::AllZero => None,
+        RadixOrder::Uniform(value) => {
             let values = alloc::vec![value; m];
-            let target = match storage {
+            let policy = match storage {
                 RawStorage::Slice(slice) if m == slice.len() => {
-                    WriteBack::Sequential(RawStorage::Slice(slice))
+                    WritePolicy::Sequential(RawStorage::Slice(slice))
                 }
-                RawStorage::Slice(slice) => WriteBack::UniformSlice(slice),
-                RawStorage::Slots(slots) => WriteBack::Sequential(RawStorage::Slots(slots)),
+                RawStorage::Slice(slice) => WritePolicy::SparseSlice(slice),
+                RawStorage::Slots(slots) => WritePolicy::Sequential(RawStorage::Slots(slots)),
             };
             Some(Sorted {
-                buf: SortedBuf::Owned { values, target },
+                buf: SortedBuf::Owned { values, policy },
             })
         }
-        RadixF64::Sorted { order, values } => Some(Sorted {
+        RadixOrder::Sorted { order, values } => Some(Sorted {
             buf: SortedBuf::Owned {
                 values,
-                target: WriteBack::U32Pairs { storage, order },
+                policy: WritePolicy::Radix { storage, order },
             },
         }),
-    }
-}
-
-/// Dynamic 32-bit inline radix sorting for `f64` slices/iterators up to `u32::MAX`.
-///
-/// Packs `(key32, idx)` into 8 bytes so `radsort` runs at most 4 inline byte
-/// passes with zero pointer chasing, selecting the 32-bit window starting at
-/// the highest differing bit across all finite values. Any equal-key runs are
-/// refined by their remaining lower bits (which always fit in `u32` since
-/// `shift <= 31`), preserving stability for ties and signed zeros.
-fn radix_order_f64<T: Float, S: BorrowMut<T>>(slots: &[S], m: usize) -> RadixF64 {
-    let (first, diff) = if m == slots.len() {
-        let Some((head, tail)) = slots.split_first() else {
-            return RadixF64::AllZero;
-        };
-        let first = (*head.borrow()).into().abs().to_bits();
-        let mut diff = 0_u64;
-        for slot in tail {
-            let bits = (*slot.borrow()).into().abs().to_bits();
-            diff |= bits ^ first;
-        }
-        (first, diff)
-    } else {
-        let Some(first_idx) = slots.iter().position(|slot| !slot.borrow().is_nan()) else {
-            return RadixF64::AllZero;
-        };
-        let first = (*slots[first_idx].borrow()).into().abs().to_bits();
-        let mut diff = 0_u64;
-        for slot in &slots[first_idx + 1..] {
-            let value: f64 = (*slot.borrow()).into();
-            let bits = value.abs().to_bits();
-            // Branchless mask (`0` for `NaN`, `u64::MAX` for finite values)
-            // avoids branch mispredictions on random `NaN`s.
-            let mask = 0_u64.wrapping_sub(u64::from(!value.is_nan()));
-            diff |= (bits ^ first) & mask;
-        }
-        (first, diff)
-    };
-
-    // All non-`NaN` elements have identical magnitude (e.g. equal values
-    // interleaved with `NaN`s): skip sorting completely.
-    if diff == 0 {
-        return if first == 0 {
-            RadixF64::AllZero
-        } else {
-            RadixF64::Uniform(f64::from_bits(first))
-        };
-    }
-
-    let highest_bit = diff.ilog2();
-    let shift = highest_bit.saturating_sub(31);
-
-    let mut order: Vec<(u32, u32)> = if m == slots.len() {
-        // Use `enumerate()` rather than `zip(0_u32..)` so the iterator stays
-        // `TrustedLen` and `collect()` writes directly without growth checks.
-        slots
-            .iter()
-            .enumerate()
-            .map(|(i, slot)| {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "extracts the 32-bit key window at `shift`; caller verified slots.len() fits in u32"
-                )]
-                (
-                    ((*slot.borrow()).into().abs().to_bits() >> shift) as u32,
-                    i as u32,
-                )
-            })
-            .collect()
-    } else {
-        // Branchless `NaN` compaction (same strategy as `radix_order_f32`).
-        let mut buf = alloc::vec![(0_u32, 0_u32); m + 1];
-        let mut out = 0_usize;
-        for (slot, i) in slots.iter().zip(0_u32..) {
-            let value: f64 = (*slot.borrow()).into();
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "extracts the 32-bit key window at `shift`"
-            )]
-            let key = (value.abs().to_bits() >> shift) as u32;
-            buf[out] = (key, i);
-            out += usize::from(!value.is_nan());
-        }
-        debug_assert_eq!(out, m);
-        buf.truncate(m);
-        buf
-    };
-
-    radsort::sort_by_key(&mut order, |&(key, _)| key);
-
-    if shift > 0 {
-        let mut start = 0_usize;
-        while start < order.len() {
-            let key = order[start].0;
-            let mut end = start + 1;
-            while end < order.len() && order[end].0 == key {
-                end += 1;
-            }
-            if end - start > 1 {
-                refine_tied_f64_run(slots, &mut order[start..end]);
-            }
-            start = end;
-        }
-    }
-
-    let values: Vec<f64> = order
-        .iter()
-        .map(|&(_, i)| (*slots[i as usize].borrow()).into())
-        .collect();
-    if values.last().is_none_or(|&v| v == 0.0) {
-        RadixF64::AllZero
-    } else {
-        RadixF64::Sorted { order, values }
-    }
-}
-
-/// Refines a contiguous run of elements sharing the same upper `64 - shift`
-/// bits (`1 <= shift <= 31`). All remaining distinguishing bits fit in `u32`,
-/// and `run` is already stably ordered by original index from stage 1.
-#[inline]
-fn refine_tied_f64_run<T: Float, S: BorrowMut<T>>(slots: &[S], run: &mut [(u32, u32)]) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "upper bits are identical in this run and shift <= 31, so lower 32 bits determine exact order"
-    )]
-    let low_bits = |idx: u32| (*slots[idx as usize].borrow()).into().abs().to_bits() as u32;
-
-    if run.len() == 2 {
-        if low_bits(run[0].1) > low_bits(run[1].1) {
-            run.swap(0, 1);
-        }
-        return;
-    }
-
-    let mut prev = low_bits(run[0].1);
-    run[0].0 = prev;
-    let mut sorted = true;
-    for entry in &mut run[1..] {
-        let low = low_bits(entry.1);
-        entry.0 = low;
-        sorted &= prev <= low;
-        prev = low;
-    }
-    if sorted {
-        return;
-    }
-    if run.len() <= SMALL_SORT_LIMIT {
-        // Original index `idx` preserves stability without allocating a merge buffer.
-        run.sort_unstable_by_key(|&(low, idx)| (low, idx));
-    } else {
-        // Inline 8-byte `(low32, idx)` radix sort: zero pointer chasing and stable.
-        radsort::sort_by_key(run, |&(low, _)| low);
     }
 }
 

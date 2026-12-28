@@ -97,26 +97,26 @@ fn qvalue_at_lambda_subnormal<R: RoundTarget>(
     let len = sorted.len();
 
     for (step, slot) in sorted.iter_mut().rev().enumerate() {
+        let p = *slot;
+        if p == 0.0 {
+            // `sorted` is ascending, so all remaining entries are already `±0.0`;
+            // stopping here preserves each zero's original sign bit.
+            break;
+        }
         if running_min > 0.0_f64 {
             let rank = len - step;
-            let p = *slot;
-            if p == 0.0 {
-                running_min = p;
-                bound_lifted = 0.0;
-            } else {
-                let p_lifted = lift_subnormal(p);
-                let rank_f = usize_to_f64::<false>(rank);
-                if p_lifted * w_f64 <= bound_lifted * rank_f {
-                    let candidate = scale_f64_by_two_float_ziv_lifted::<R>(
-                        p_lifted,
-                        w_f64,
-                        one_minus_l * rank_f,
-                        64.0,
-                    )
-                    .unwrap_or_else(|| qvalue_lambda_exact::<R>(p, w, rank, lambda));
-                    running_min = min_non_nan(running_min, candidate);
-                    bound_lifted = lifted_upper_bound_scaled(running_min, oml_hi);
-                }
+            let p_lifted = lift_subnormal(p);
+            let rank_f = usize_to_f64::<false>(rank);
+            if p_lifted * w_f64 <= bound_lifted * rank_f {
+                let candidate = scale_f64_by_two_float_ziv_lifted::<R>(
+                    p_lifted,
+                    w_f64,
+                    one_minus_l * rank_f,
+                    64.0,
+                )
+                .unwrap_or_else(|| qvalue_lambda_exact::<R>(p, w, rank, lambda));
+                running_min = min_non_nan(running_min, candidate);
+                bound_lifted = lifted_upper_bound_scaled(running_min, oml_hi);
             }
         }
         *slot = running_min;
@@ -139,9 +139,14 @@ fn qvalue_at_lambda_slow<R: RoundTarget>(
     let mut bound = upper_bound(running_min * oml_hi);
 
     for (step, slot) in sorted.iter_mut().rev().enumerate() {
+        let p = *slot;
+        if p == 0.0 {
+            // `sorted` is ascending, so all remaining entries are already `±0.0`;
+            // stopping here preserves each zero's original sign bit.
+            break;
+        }
         if running_min > 0.0_f64 {
             let rank = lp - step;
-            let p = *slot;
             if p * wf <= bound * (rank as f64) {
                 let candidate = qvalue_lambda_scale::<R>(p, w, rank, lambda, one_minus_l);
                 running_min = min_non_nan(running_min, candidate);

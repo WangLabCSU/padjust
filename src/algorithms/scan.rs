@@ -82,18 +82,18 @@ fn cummin_ratio_subnormal<const LARGE: bool, R: RoundTarget>(
     let mut bound_lifted = lifted_upper_bound(running_min);
     let len = sorted.len();
     for (step, slot) in sorted.iter_mut().rev().enumerate() {
+        let p = *slot;
+        if p == 0.0 {
+            // `sorted` is ascending, so all remaining entries are already `±0.0`;
+            // stopping here preserves each zero's original sign bit.
+            break;
+        }
         if running_min > 0.0_f64 {
             let rank = len - step;
-            let p = *slot;
-            if p == 0.0 {
-                running_min = p;
-                bound_lifted = 0.0;
-            } else {
-                let p_lifted = lift_subnormal(p);
-                if p_lifted * nf <= bound_lifted * usize_to_f64::<LARGE>(rank) {
-                    running_min = min_non_nan(running_min, round_mul_div_u64(p, n, rank, R::TIE));
-                    bound_lifted = lifted_upper_bound(running_min);
-                }
+            let p_lifted = lift_subnormal(p);
+            if p_lifted * nf <= bound_lifted * usize_to_f64::<LARGE>(rank) {
+                running_min = min_non_nan(running_min, round_mul_div_u64(p, n, rank, R::TIE));
+                bound_lifted = lifted_upper_bound(running_min);
             }
         }
         *slot = running_min;
@@ -196,30 +196,25 @@ fn cummin_two_float_subnormal<const LARGE: bool, R: RoundTarget, F: FnMut(f64, u
     let len = sorted.len();
 
     for (step, slot) in sorted.iter_mut().rev().enumerate() {
+        let p = *slot;
+        if p == 0.0 {
+            // `sorted` is ascending, so all remaining entries are already `±0.0`;
+            // stopping here preserves each zero's original sign bit.
+            break;
+        }
         if running_min > 0.0_f64 {
             let rank = len - step;
-            let p = *slot;
-            if p == 0.0 {
-                running_min = p;
-                bound_lifted = 0.0;
-            } else {
-                let p_lifted = lift_subnormal(p);
-                let rank_f = usize_to_f64::<LARGE>(rank);
-                if p_lifted * scale_hi <= bound_lifted * rank_f {
-                    let approx = if LARGE {
-                        scale_two_float_ziv::<R>(p, scale, TwoFloat::from(rank), margin_factor)
-                    } else {
-                        scale_two_float_by_f64_ziv_lifted::<R>(
-                            p_lifted,
-                            scale,
-                            rank_f,
-                            margin_factor,
-                        )
-                    };
-                    let candidate = approx.unwrap_or_else(|| call_exact_rank(exact, p, rank));
-                    running_min = min_non_nan(running_min, candidate);
-                    bound_lifted = lifted_upper_bound(running_min);
-                }
+            let p_lifted = lift_subnormal(p);
+            let rank_f = usize_to_f64::<LARGE>(rank);
+            if p_lifted * scale_hi <= bound_lifted * rank_f {
+                let approx = if LARGE {
+                    scale_two_float_ziv::<R>(p, scale, TwoFloat::from(rank), margin_factor)
+                } else {
+                    scale_two_float_by_f64_ziv_lifted::<R>(p_lifted, scale, rank_f, margin_factor)
+                };
+                let candidate = approx.unwrap_or_else(|| call_exact_rank(exact, p, rank));
+                running_min = min_non_nan(running_min, candidate);
+                bound_lifted = lifted_upper_bound(running_min);
             }
         }
         *slot = running_min;

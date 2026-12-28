@@ -22,7 +22,10 @@ pub(super) fn prune_above<'a, T: Float>(
     if input.len() <= PRUNE_MIN_LEN || !input.is_unsorted() || threshold >= 1.0 {
         return Some(input);
     }
-    let tau = T::ceil_from_f64(threshold);
+    // `T::from_f64` is monotone and exact on every `T`, so
+    // `v <= threshold` implies `v <= T::from_f64(threshold)`; thus any
+    // pruned `v > tau` strictly satisfies `f64::from(v) > threshold`.
+    let tau = T::from_f64(threshold);
     if tau >= T::ONE {
         return Some(input);
     }
@@ -98,23 +101,7 @@ pub(super) fn prune_above<'a, T: Float>(
 fn count_at_most<T: Float>(storage: StorageRef<'_, '_, T>, threshold: T) -> usize {
     match storage {
         StorageRef::DenseSlice(p) | StorageRef::SparseSlice(p) => {
-            if core::mem::size_of::<T>() == core::mem::size_of::<u32>() {
-                let mut total = 0_usize;
-                for chunk in p.chunks(1 << 20) {
-                    let mut count = 0_u32;
-                    for &value in chunk {
-                        count += u32::from(value <= threshold);
-                    }
-                    total += count as usize;
-                }
-                total
-            } else {
-                let mut total = 0_usize;
-                for &value in p {
-                    total += usize::from(value <= threshold);
-                }
-                total
-            }
+            T::count_slice(p, |value| value <= threshold)
         }
         StorageRef::Slots(slots) => {
             let mut total = 0_usize;

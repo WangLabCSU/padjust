@@ -100,6 +100,11 @@ fn two_stage_scale<const BKY: bool, const LARGE: bool, const SUBNORMAL: bool, R:
 
     for i in (0..sorted.len()).rev() {
         let p = sorted[i];
+        if p == 0.0 {
+            // `sorted` is ascending, so all remaining entries are already `±0.0`;
+            // stopping here preserves each zero's original sign bit.
+            break;
+        }
         state.first_rank = state.first_rank.min(i);
         advance_two_stage::<BKY, LARGE, SUBNORMAL, R>(sorted, n, total_f, p, i + 1, &mut state);
         sorted[i] = state.min_level;

@@ -288,13 +288,12 @@ use core::str::FromStr;
 
 mod algorithms;
 mod error;
-mod float;
 mod numeric;
 mod pvalues;
 
 pub use crate::algorithms::Pi0;
 pub use crate::error::Error;
-pub use crate::float::Float;
+pub use crate::pvalues::Float;
 use crate::pvalues::{PValues, Sortable};
 
 /// Multiple-testing p-value adjustment method.
@@ -443,7 +442,7 @@ impl Method {
     /// ```
     #[inline]
     pub fn adjust<T: Float>(self, p: &mut [T]) -> Result<(), Error> {
-        self.dispatch(p, None)
+        self.dispatch_slice(p, None)
     }
 
     /// Adjusts p-values in place with an explicit comparison count `n`.
@@ -474,14 +473,14 @@ impl Method {
     /// ```
     #[inline]
     pub fn adjust_with_n<T: Float>(self, p: &mut [T], n: usize) -> Result<(), Error> {
-        self.dispatch(p, Some(n))
+        self.dispatch_slice(p, Some(n))
     }
 
     #[inline]
-    fn dispatch<T: Float>(self, p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
+    fn dispatch_slice<T: Float>(self, p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
         match self {
             Self::None => {
-                pvalues::check_slice(p, explicit_n)?;
+                PValues::check_slice(p, explicit_n)?;
                 Ok(())
             }
             Self::Bonferroni => {
@@ -576,7 +575,7 @@ impl Method {
     {
         match self {
             Self::None => {
-                pvalues::check_iter(iter, explicit_n)?;
+                PValues::check_iter(iter, explicit_n)?;
                 Ok(())
             }
             Self::Bonferroni => {
@@ -949,6 +948,41 @@ mod tests {
             let mut one = [1.0_f64];
             method.adjust(&mut one).expect("one");
             assert_eq!(one[0].to_bits(), 1.0_f64.to_bits(), "{method}");
+        }
+    }
+
+    #[test]
+    fn adjust_preserves_mixed_signed_zero_bits_across_all_methods() {
+        let extra_methods = [
+            Method::QValue(Pi0::fixed(0.5).expect("valid fixed pi0")),
+            Method::QValue(Pi0::lambda(0.5).expect("valid lambda pi0")),
+            Method::QValue(Pi0::lambda(1e-20).expect("valid tiny lambda pi0")),
+            Method::QValue(Pi0::bootstrap()),
+            Method::QValue(Pi0::smoother()),
+        ];
+        let base64 = [0.0_f64, -0.0, 0.25, -0.0, 0.0, 0.75, 0.9, 0.95];
+        let base32 = [0.0_f32, -0.0, 0.25, -0.0, 0.0, 0.75, 0.9, 0.95];
+
+        for method in Method::ALL.iter().copied().chain(extra_methods) {
+            let mut got64 = base64;
+            method.adjust(&mut got64).expect("valid f64");
+            for idx in [0, 1, 3, 4] {
+                assert_eq!(
+                    got64[idx].to_bits(),
+                    base64[idx].to_bits(),
+                    "f64 {method} idx={idx}"
+                );
+            }
+
+            let mut got32 = base32;
+            method.adjust(&mut got32).expect("valid f32");
+            for idx in [0, 1, 3, 4] {
+                assert_eq!(
+                    got32[idx].to_bits(),
+                    base32[idx].to_bits(),
+                    "f32 {method} idx={idx}"
+                );
+            }
         }
     }
 
