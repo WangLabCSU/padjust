@@ -2,48 +2,45 @@ mod exact;
 mod exp_table;
 mod pow;
 
+use crate::Float;
 use crate::numeric::RoundTarget;
 use crate::numeric::subnormal::NORMAL_SAFE;
-use crate::utils::{apply_unsorted_iter, apply_unsorted_slice};
-use crate::{Error, Float};
+use crate::pvalues::{PValues, Storage};
 
 use self::exact::sidak_tiny;
 use self::exp_table::sidak_exp_table;
 use self::pow::{sidak_direct_loop, sidak_pow_complement, sidak_taylor_small};
 
-pub(crate) fn sidak<T: Float>(p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
-    apply_unsorted_slice(p, explicit_n, |p, n, n_non_nan| {
-        let saturate_p = saturate_threshold::<T::Round>(n);
-        if n_non_nan == p.len() {
+pub(crate) fn sidak<T: Float>(input: PValues<'_, T>) {
+    if input.is_empty() {
+        return;
+    }
+    let n = input.n();
+    let saturate_p = saturate_threshold::<T::Round>(n);
+    match input.into_storage() {
+        Storage::DenseSlice(p) => {
             for x in p.iter_mut() {
                 sidak_scale_non_nan(x, n, saturate_p);
             }
-        } else {
+        }
+        Storage::SparseSlice(p) => {
             for x in p.iter_mut() {
                 sidak_scale_maybe_nan(x, n, saturate_p);
             }
         }
-    })
-}
-
-pub(crate) fn sidak_iter<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
-where
-    T: Float + 'a,
-    I: Iterator<Item = &'a mut T>,
-{
-    apply_unsorted_iter(iter, explicit_n, |slots, n| {
-        let saturate_p = saturate_threshold::<T::Round>(n);
-        for slot in slots {
-            sidak_scale_non_nan(*slot, n, saturate_p);
+        Storage::Slots(slots) => {
+            for slot in slots {
+                sidak_scale_non_nan(slot, n, saturate_p);
+            }
         }
-    })
+    }
 }
 
-/// Saturation bound `S` where `e^(-S) < 2^-(TARGET_MANTISSA_BITS + 1)`
+/// Saturation bound `S` where `e^(-S) < 2^-(MANTISSA_BITS + 1)`
 /// (`37.5` for `f64`, `17.5` for `f32`), guaranteeing `1 - (1 - p)^n` rounds to `1.0`.
 #[inline]
-fn sidak_saturate<R: RoundTarget>() -> f64 {
-    if R::TARGET_MANTISSA_BITS <= 24 {
+pub(super) fn sidak_saturate<R: RoundTarget>() -> f64 {
+    if R::MANTISSA_BITS <= f32::MANTISSA_DIGITS {
         17.5
     } else {
         37.5
@@ -218,8 +215,8 @@ mod tests {
         slice[129] = -0.0;
         let mut iter = slice;
 
-        sidak(&mut slice, None).unwrap();
-        sidak_iter(iter.iter_mut(), None).unwrap();
+        sidak(PValues::try_from_slice(&mut slice, None).expect("valid slice"));
+        sidak(PValues::try_from_iter(iter.iter_mut(), None).expect("valid iter"));
         assert_eq!(slice.map(f64::to_bits), iter.map(f64::to_bits));
         assert_eq!(slice[0].to_bits(), 1.0_f64.to_bits());
         assert_eq!(slice[64].to_bits(), 0x7ff8_0000_0000_0042);
@@ -229,7 +226,7 @@ mod tests {
     #[test]
     fn sidak_adjusts_four_values_in_place() {
         let mut values = [0.0_f64, 0.2, 0.5, 1.0];
-        sidak(&mut values, None).expect("valid p-values");
+        sidak(PValues::try_from_slice(&mut values, None).expect("valid p-values"));
         assert_eq!(
             values.map(f64::to_bits),
             [0.0_f64, 0.5904, 0.9375, 1.0].map(f64::to_bits)
@@ -239,7 +236,7 @@ mod tests {
     #[test]
     fn sidak_iter_uses_only_the_yielded_values_as_the_comparison_count() {
         let mut values = [0.0_f64, 0.2, 0.5, 1.0];
-        sidak_iter(values.iter_mut().step_by(2), None).expect("valid p-values");
+        sidak(PValues::try_from_iter(values.iter_mut().step_by(2), None).expect("valid p-values"));
         assert_eq!(
             values.map(f64::to_bits),
             [0.0_f64, 0.2, 0.75, 1.0].map(f64::to_bits)

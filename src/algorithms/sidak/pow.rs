@@ -10,24 +10,24 @@ const SPLIT: f64 = ((1_u64 << f64::MANTISSA_DIGITS.div_ceil(2)) + 1) as f64;
 /// `NORMAL_SAFE <= p * exp < 0.01` and `9 <= exp <= 2^53`.
 #[inline]
 pub(super) fn sidak_taylor_small<R: RoundTarget>(p: f64, exp_f: f64, product: f64) -> Option<f64> {
-    if R::TARGET_MANTISSA_BITS <= 24 {
+    if R::MANTISSA_BITS <= f32::MANTISSA_DIGITS {
         #[cold]
         #[inline(never)]
         fn fallback<R: RoundTarget>(p: f64, exp_f: f64, product: f64) -> Option<f64> {
-            sidak_taylor_small_f64::<R>(p, exp_f, product)
+            sidak_taylor_small_two_float::<R>(p, exp_f, product)
         }
 
-        if let Some(val) = sidak_taylor_small_f32::<R>(p, exp_f, product) {
+        if let Some(val) = sidak_taylor_small_fast::<R>(p, exp_f, product) {
             return Some(val);
         }
         return fallback::<R>(p, exp_f, product);
     }
-    sidak_taylor_small_f64::<R>(p, exp_f, product)
+    sidak_taylor_small_two_float::<R>(p, exp_f, product)
 }
 
 /// Pure `f64` alternating binomial-series Ziv fast path for `f32` targets.
 #[inline]
-fn sidak_taylor_small_f32<R: RoundTarget>(p: f64, exp_f: f64, product: f64) -> Option<f64> {
+fn sidak_taylor_small_fast<R: RoundTarget>(p: f64, exp_f: f64, product: f64) -> Option<f64> {
     let t1 = product;
     let t2 = 0.5 * ((exp_f - 1.0) * p) * t1;
     let t3 = ((exp_f - 2.0) * p) * (1.0 / 3.0) * t2;
@@ -46,7 +46,7 @@ fn sidak_taylor_small_f32<R: RoundTarget>(p: f64, exp_f: f64, product: f64) -> O
 }
 
 #[inline]
-fn sidak_taylor_small_f64<R: RoundTarget>(p: f64, exp_f: f64, product: f64) -> Option<f64> {
+fn sidak_taylor_small_two_float<R: RoundTarget>(p: f64, exp_f: f64, product: f64) -> Option<f64> {
     let t1 = TwoFloat::new_mul_with_fma(p, exp_f);
     if product < 1e-6 {
         let t2 = 0.5 * ((exp_f - 1.0) * p) * product;
@@ -161,7 +161,7 @@ pub(super) fn sidak_direct_loop<R: RoundTarget>(p: f64, exp: usize) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{sidak_taylor_small, sidak_taylor_small_f32};
+    use super::{sidak_taylor_small, sidak_taylor_small_fast};
     use crate::algorithms::sidak::exact::sidak_exact_ziv;
     use crate::numeric::RoundF32;
 
@@ -170,7 +170,7 @@ mod tests {
         clippy::cast_possible_truncation,
         reason = "round certified f64 intermediates to final f32 outputs for comparison"
     )]
-    fn sidak_taylor_small_f32_matches_exact_across_taylor_range() {
+    fn taylor_fast_path_matches_exact_for_f32() {
         let cases: &[(f32, usize)] = &[
             (1e-10, 100_000), // product ≈ 1e-5 (< 1e-4 branch)
             (5e-10, 100_000), // product ≈ 5e-5 (< 1e-4 branch)
@@ -188,7 +188,7 @@ mod tests {
                 .expect("taylor path certifies concrete f32 input") as f32;
             assert_eq!(got.to_bits(), want.to_bits(), "p={p32:e}, exp={exp}");
 
-            let fast = sidak_taylor_small_f32::<RoundF32>(p, exp_f, product)
+            let fast = sidak_taylor_small_fast::<RoundF32>(p, exp_f, product)
                 .expect("f32 taylor fast path certifies concrete non-midpoint input")
                 as f32;
             assert_eq!(
@@ -204,12 +204,12 @@ mod tests {
         clippy::cast_possible_truncation,
         reason = "round certified f64 intermediates to final f32 outputs for comparison"
     )]
-    fn sidak_taylor_small_f32_falls_back_to_two_float_near_midpoint() {
+    fn taylor_small_falls_back_to_two_float_near_f32_midpoint() {
         let p = f64::from(f32::from_bits(0x3174_cc09));
         let exp = 65_536_usize;
         let exp_f = exp as f64;
         let product = p * exp_f;
-        assert_eq!(sidak_taylor_small_f32::<RoundF32>(p, exp_f, product), None);
+        assert_eq!(sidak_taylor_small_fast::<RoundF32>(p, exp_f, product), None);
 
         let want = sidak_exact_ziv::<RoundF32>(p, exp) as f32;
         let got = sidak_taylor_small::<RoundF32>(p, exp_f, product)

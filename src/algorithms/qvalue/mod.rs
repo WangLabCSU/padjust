@@ -8,7 +8,7 @@ use core::hash::{Hash, Hasher};
 use core::mem;
 
 use crate::numeric::RoundTarget;
-use crate::utils::{apply_sorted_iter, apply_sorted_slice};
+use crate::pvalues::Sortable;
 use crate::{Error, Float};
 
 use self::bootstrap::qvalue_bootstrap;
@@ -17,24 +17,11 @@ use self::grid::count_at_least;
 use self::lambda::qvalue_at_lambda;
 use self::smoother::qvalue_smoother;
 
-pub(crate) fn qvalue_slice<T: Float>(
-    p: &mut [T],
-    explicit_n: Option<usize>,
-    mode: Pi0,
-) -> Result<(), Error> {
-    apply_sorted_slice(p, explicit_n, |sorted, n| {
-        qvalue_impl::<T::Round>(sorted, n, mode);
-    })
-}
-
-pub(crate) fn qvalue<'a, T, I>(iter: I, explicit_n: Option<usize>, mode: Pi0) -> Result<(), Error>
-where
-    T: Float + 'a,
-    I: Iterator<Item = &'a mut T>,
-{
-    apply_sorted_iter(iter, explicit_n, |sorted, n| {
-        qvalue_impl::<T::Round>(sorted, n, mode);
-    })
+pub(crate) fn qvalue<T: Float>(input: Sortable<'_, T>, mode: Pi0) {
+    let n = input.n();
+    if let Some(mut sorted) = input.sort() {
+        qvalue_impl::<T::Round>(sorted.as_mut_slice(), n, mode);
+    }
 }
 
 fn qvalue_impl<R: RoundTarget>(sorted: &mut [f64], n: usize, mode: Pi0) {
@@ -218,11 +205,14 @@ mod tests {
         p[19] = 0.91;
 
         let mut bh = p;
-        super::super::benjamini_hochberg(bh.iter_mut(), None).expect("valid p-values");
+        super::super::benjamini_hochberg(Sortable::try_from_slice(&mut bh, None).expect("valid"));
 
         for mode in [Pi0::smoother(), Pi0::bootstrap()] {
             let mut got = p;
-            qvalue(got.iter_mut(), None, mode).expect("valid p-values");
+            qvalue(
+                Sortable::try_from_slice(&mut got, None).expect("valid"),
+                mode,
+            );
             assert_eq!(got.map(f64::to_bits), bh.map(f64::to_bits), "{mode:?}");
         }
     }
@@ -233,14 +223,20 @@ mod tests {
         base[19] = 0.95;
 
         let mut bh = base;
-        super::super::benjamini_hochberg(bh.iter_mut(), None).expect("valid p-values");
+        super::super::benjamini_hochberg(Sortable::try_from_slice(&mut bh, None).expect("valid"));
 
         for mode in [Pi0::smoother(), Pi0::bootstrap()] {
             let mut at_boundary = base;
             let mut padded = [0.01_f64; 19];
 
-            qvalue(at_boundary.iter_mut(), None, mode).expect("valid p-values");
-            qvalue(padded.iter_mut(), Some(20), mode).expect("valid p-values");
+            qvalue(
+                Sortable::try_from_slice(&mut at_boundary, None).expect("valid"),
+                mode,
+            );
+            qvalue(
+                Sortable::try_from_slice(&mut padded, Some(20)).expect("valid"),
+                mode,
+            );
 
             assert!(at_boundary[0] < bh[0], "{mode:?}");
             for (g, w) in padded.iter().zip(&at_boundary[..19]) {

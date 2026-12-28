@@ -72,7 +72,7 @@ impl TieBreak {
 #[allow(unreachable_pub)] // Required to be `pub` by `Sealed::Round`; Rust 1.85–1.86 warns `unreachable_pub`.
 pub trait RoundTarget: Copy {
     /// Number of significand bits in the final IEEE 754 output format (`53` for `f64`, `24` for `f32`).
-    const TARGET_MANTISSA_BITS: u32;
+    const MANTISSA_BITS: u32;
     const TIE: TieBreak;
     const TIE_UP: TieBreak;
     const TIE_DOWN: TieBreak;
@@ -111,7 +111,7 @@ pub trait RoundTarget: Copy {
 pub struct RoundF64;
 
 impl RoundTarget for RoundF64 {
-    const TARGET_MANTISSA_BITS: u32 = f64::MANTISSA_DIGITS;
+    const MANTISSA_BITS: u32 = f64::MANTISSA_DIGITS;
     const TIE: TieBreak = TieBreak::ToEven;
     const TIE_UP: TieBreak = TieBreak::ToEvenUp;
     const TIE_DOWN: TieBreak = TieBreak::ToEvenDown;
@@ -137,7 +137,7 @@ impl RoundTarget for RoundF64 {
 pub struct RoundF32;
 
 impl RoundTarget for RoundF32 {
-    const TARGET_MANTISSA_BITS: u32 = f32::MANTISSA_DIGITS;
+    const MANTISSA_BITS: u32 = f32::MANTISSA_DIGITS;
     const TIE: TieBreak = TieBreak::ToOdd;
     const TIE_UP: TieBreak = TieBreak::ToOddUp;
     const TIE_DOWN: TieBreak = TieBreak::ToOddDown;

@@ -1,26 +1,21 @@
 mod hull;
 
+use crate::Float;
 use crate::numeric::RoundTarget;
 use crate::numeric::exact::{round_mul_div_u64, round_mul_usize};
 use crate::numeric::scale::{mul_usize_exact, scale_ratio_u64, usize_to_f64};
 use crate::numeric::subnormal::{lift_subnormal, unlift_subnormal};
-use crate::utils::{apply_sorted_iter, apply_sorted_slice};
-use crate::{Error, Float};
+use crate::pvalues::Sortable;
 
 use self::hull::hommel_hull_caps;
 use super::hochberg::hochberg_sorted;
 use super::scan::{clamp_one, max_non_nan, min_non_nan};
 
-pub(crate) fn hommel_slice<T: Float>(p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
-    apply_sorted_slice(p, explicit_n, hommel_impl::<T::Round>)
-}
-
-pub(crate) fn hommel<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
-where
-    T: Float + 'a,
-    I: Iterator<Item = &'a mut T>,
-{
-    apply_sorted_iter(iter, explicit_n, hommel_impl::<T::Round>)
+pub(crate) fn hommel<T: Float>(input: Sortable<'_, T>) {
+    let n = input.n();
+    if let Some(mut sorted) = input.sort() {
+        hommel_impl::<T::Round>(sorted.as_mut_slice(), n);
+    }
 }
 
 /// Hommel adjustment on ascending-sorted `sorted` in `[0.0, 1.0]` for `n`
@@ -259,7 +254,7 @@ mod tests {
 
     fn run_hommel(input: &[f64], n: usize) -> Vec<f64> {
         let mut out = input.to_vec();
-        hommel(out.iter_mut(), Some(n)).expect("valid p-values");
+        hommel(Sortable::try_from_slice(&mut out, Some(n)).expect("valid"));
         out
     }
 
@@ -319,7 +314,7 @@ mod tests {
     #[test]
     fn hommel_matches_expected_values_on_padded_input() {
         let mut padded = [0.04_f64, 0.001, 0.2, 0.01, 0.05];
-        hommel(padded.iter_mut(), Some(8)).expect("valid p-values");
+        hommel(Sortable::try_from_slice(&mut padded, Some(8)).expect("valid"));
         for (g, w) in padded.iter().zip([0.2, 0.008, 0.8, 0.07, 0.25]) {
             assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
         }
@@ -328,30 +323,30 @@ mod tests {
     #[test]
     fn hommel_preserves_ties_with_padding() {
         let mut ties = [0.03_f64; 4];
-        hommel(ties.iter_mut(), Some(6)).expect("valid p-values");
+        hommel(Sortable::try_from_slice(&mut ties, Some(6)).expect("valid"));
         assert_eq!(ties.map(f64::to_bits), [0.09_f64.to_bits(); 4]);
     }
 
     #[test]
     fn hommel_n_equals_two_delegates_to_hochberg() {
         let mut pair = [0.02_f64, 0.04];
-        hommel(pair.iter_mut(), None).expect("valid p-values");
+        hommel(Sortable::try_from_slice(&mut pair, None).expect("valid"));
         assert!((pair[0] - 0.04).abs() <= 1e-15);
         assert!((pair[1] - 0.04).abs() <= 1e-15);
 
         let mut single_padded = [0.02_f64];
-        hommel(single_padded.iter_mut(), Some(2)).expect("valid p-values");
+        hommel(Sortable::try_from_slice(&mut single_padded, Some(2)).expect("valid"));
         assert!((single_padded[0] - 0.04).abs() <= 1e-15);
     }
 
     #[test]
     fn hommel_handles_padded_inputs_past_hull() {
         let mut saturated = [0.6_f64, 0.9];
-        hommel(saturated.iter_mut(), Some(5)).expect("valid p-values");
+        hommel(Sortable::try_from_slice(&mut saturated, Some(5)).expect("valid"));
         assert_eq!(saturated.map(f64::to_bits), [1.0_f64.to_bits(); 2]);
 
         let mut mixed = [0.2_f64, 0.8];
-        hommel(mixed.iter_mut(), Some(4)).expect("valid p-values");
+        hommel(Sortable::try_from_slice(&mut mixed, Some(4)).expect("valid"));
         assert!((mixed[0] - 0.8).abs() <= 1e-15);
         assert_eq!(mixed[1].to_bits(), 1.0_f64.to_bits());
     }
@@ -359,7 +354,7 @@ mod tests {
     #[test]
     fn hommel_handles_huge_n_in_linear_space() {
         let mut p = [1e-12_f64, 1e-10];
-        hommel(p.iter_mut(), Some(1_000_000_000)).expect("valid p-values");
+        hommel(Sortable::try_from_slice(&mut p, Some(1_000_000_000)).expect("valid"));
         assert!((p[0] - 1e-3).abs() <= 1e-12);
         assert!((p[1] - 0.099_999_999_9).abs() <= 1e-12);
     }
@@ -369,7 +364,7 @@ mod tests {
         let below_one = 1.0 - f64::EPSILON / 2.0;
         let above_one = 1.0 + f64::EPSILON;
         let mut p = [below_one / 4.0, above_one / 2.0];
-        hommel(p.iter_mut(), Some(4)).expect("valid p-values");
+        hommel(Sortable::try_from_slice(&mut p, Some(4)).expect("valid"));
         assert_eq!(p.map(f64::to_bits), [below_one, 1.0].map(f64::to_bits));
     }
 

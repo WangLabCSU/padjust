@@ -1,25 +1,17 @@
+use crate::Float;
 use crate::numeric::RoundTarget;
 use crate::numeric::exact::round_mul_usize;
 use crate::numeric::scale::mul_usize_exact;
 use crate::numeric::subnormal::prefix_len as subnormal_prefix_len;
-use crate::utils::{apply_sorted_iter, apply_sorted_slice};
-use crate::{Error, Float};
+use crate::pvalues::Sortable;
 
 use super::scan::min_non_nan;
 
-pub(crate) fn hochberg_slice<T: Float>(
-    p: &mut [T],
-    explicit_n: Option<usize>,
-) -> Result<(), Error> {
-    apply_sorted_slice(p, explicit_n, hochberg_sorted::<T::Round>)
-}
-
-pub(crate) fn hochberg<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
-where
-    T: Float + 'a,
-    I: Iterator<Item = &'a mut T>,
-{
-    apply_sorted_iter(iter, explicit_n, hochberg_sorted::<T::Round>)
+pub(crate) fn hochberg<T: Float>(input: Sortable<'_, T>) {
+    let n = input.n();
+    if let Some(mut sorted) = input.sort() {
+        hochberg_sorted::<T::Round>(sorted.as_mut_slice(), n);
+    }
 }
 
 pub(super) fn hochberg_sorted<R: RoundTarget>(sorted: &mut [f64], n: usize) {
@@ -75,7 +67,7 @@ mod tests {
     fn hochberg_enforces_step_up_cummin() {
         // Reverse pass: 1 * 0.05 = 0.05; 2 * 0.04 = 0.08 -> pulled to 0.05; 3 * 0.01 = 0.03
         let mut got = [0.01_f64, 0.04, 0.05];
-        hochberg(got.iter_mut(), None).expect("valid p-values");
+        hochberg(Sortable::try_from_slice(&mut got, None).expect("valid"));
         let want = [0.03, 0.05, 0.05];
         for (g, w) in got.iter().zip(want) {
             assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
@@ -86,7 +78,7 @@ mod tests {
     fn hochberg_supports_n_greater_than_len() {
         // Multipliers are 4 for largest, 5 for smallest.
         let mut padded = [0.05_f64, 0.3];
-        hochberg(padded.iter_mut(), Some(5)).expect("valid p-values");
+        hochberg(Sortable::try_from_slice(&mut padded, Some(5)).expect("valid"));
         assert!((padded[0] - 0.25).abs() <= 1e-15);
         assert_eq!(padded[1].to_bits(), 1.0_f64.to_bits());
     }

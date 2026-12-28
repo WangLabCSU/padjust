@@ -9,6 +9,8 @@ mod private {
         const ONE: Self;
 
         fn from_f64(x: f64) -> Self;
+        /// Smallest representable value of `Self` greater than or equal to `x`.
+        fn ceil_from_f64(x: f64) -> Self;
         fn is_nan(self) -> bool;
         fn abs(self) -> Self;
         fn to_bits(self) -> Self::Bits;
@@ -31,6 +33,22 @@ mod private {
         )]
         fn from_f64(x: f64) -> Self {
             x as Self
+        }
+
+        #[inline]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "round threshold upward to the smallest f32 >= x"
+        )]
+        fn ceil_from_f64(x: f64) -> Self {
+            debug_assert!(x > 0.0 && x <= 1.0, "threshold {x} must be in (0, 1]");
+            let rounded = x as Self;
+            if f64::from(rounded) < x {
+                // For nonnegative finite `f32`, the next representable value is `bits + 1`.
+                Self::from_bits(rounded.to_bits() + 1)
+            } else {
+                rounded
+            }
         }
 
         #[inline]
@@ -63,6 +81,11 @@ mod private {
 
         #[inline]
         fn from_f64(x: f64) -> Self {
+            x
+        }
+
+        #[inline]
+        fn ceil_from_f64(x: f64) -> Self {
             x
         }
 

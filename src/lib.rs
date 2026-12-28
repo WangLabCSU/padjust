@@ -290,11 +290,12 @@ mod algorithms;
 mod error;
 mod float;
 mod numeric;
-mod utils;
+mod pvalues;
 
 pub use crate::algorithms::Pi0;
 pub use crate::error::Error;
 pub use crate::float::Float;
+use crate::pvalues::{PValues, Sortable};
 
 /// Multiple-testing p-value adjustment method.
 ///
@@ -479,18 +480,22 @@ impl Method {
     #[inline]
     fn dispatch<T: Float>(self, p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
         match self {
-            Self::BenjaminiHochberg => algorithms::benjamini_hochberg_slice(p, explicit_n),
-            Self::Bonferroni => algorithms::bonferroni(p, explicit_n),
-            Self::Holm => algorithms::holm_slice(p, explicit_n),
-            Self::QValue(pi0) => algorithms::qvalue_slice(p, explicit_n, pi0),
-            Self::BenjaminiYekutieli => algorithms::benjamini_yekutieli_slice(p, explicit_n),
-            Self::Sidak => algorithms::sidak(p, explicit_n),
-            Self::HolmSidak => algorithms::holm_sidak_slice(p, explicit_n),
-            Self::Hochberg => algorithms::hochberg_slice(p, explicit_n),
-            Self::Hommel => algorithms::hommel_slice(p, explicit_n),
-            Self::TwoStageBH => algorithms::two_stage_bh_slice(p, explicit_n),
-            Self::TwoStageBKY => algorithms::two_stage_bky_slice(p, explicit_n),
-            Self::None => algorithms::none(p, explicit_n),
+            Self::None => {
+                pvalues::check_slice(p, explicit_n)?;
+                Ok(())
+            }
+            Self::Bonferroni => {
+                algorithms::bonferroni(PValues::try_from_slice(p, explicit_n)?);
+                Ok(())
+            }
+            Self::Sidak => {
+                algorithms::sidak(PValues::try_from_slice(p, explicit_n)?);
+                Ok(())
+            }
+            _ => {
+                self.dispatch_sortable(Sortable::try_from_slice(p, explicit_n)?);
+                Ok(())
+            }
         }
     }
 
@@ -570,18 +575,40 @@ impl Method {
         I: Iterator<Item = &'a mut T>,
     {
         match self {
-            Self::BenjaminiHochberg => algorithms::benjamini_hochberg(iter, explicit_n),
-            Self::Bonferroni => algorithms::bonferroni_iter(iter, explicit_n),
-            Self::Holm => algorithms::holm(iter, explicit_n),
-            Self::QValue(pi0) => algorithms::qvalue(iter, explicit_n, pi0),
-            Self::BenjaminiYekutieli => algorithms::benjamini_yekutieli(iter, explicit_n),
-            Self::Sidak => algorithms::sidak_iter(iter, explicit_n),
-            Self::HolmSidak => algorithms::holm_sidak(iter, explicit_n),
-            Self::Hochberg => algorithms::hochberg(iter, explicit_n),
-            Self::Hommel => algorithms::hommel(iter, explicit_n),
-            Self::TwoStageBH => algorithms::two_stage_bh(iter, explicit_n),
-            Self::TwoStageBKY => algorithms::two_stage_bky(iter, explicit_n),
-            Self::None => algorithms::none_iter(iter, explicit_n),
+            Self::None => {
+                pvalues::check_iter(iter, explicit_n)?;
+                Ok(())
+            }
+            Self::Bonferroni => {
+                algorithms::bonferroni(PValues::try_from_iter(iter, explicit_n)?);
+                Ok(())
+            }
+            Self::Sidak => {
+                algorithms::sidak(PValues::try_from_iter(iter, explicit_n)?);
+                Ok(())
+            }
+            _ => {
+                self.dispatch_sortable(Sortable::try_from_iter(iter, explicit_n)?);
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    fn dispatch_sortable<T: Float>(self, sortable: Sortable<'_, T>) {
+        match self {
+            Self::BenjaminiHochberg => algorithms::benjamini_hochberg(sortable),
+            Self::Holm => algorithms::holm(sortable),
+            Self::QValue(pi0) => algorithms::qvalue(sortable, pi0),
+            Self::BenjaminiYekutieli => algorithms::benjamini_yekutieli(sortable),
+            Self::HolmSidak => algorithms::holm_sidak(sortable),
+            Self::Hochberg => algorithms::hochberg(sortable),
+            Self::Hommel => algorithms::hommel(sortable),
+            Self::TwoStageBH => algorithms::two_stage_bh(sortable),
+            Self::TwoStageBKY => algorithms::two_stage_bky(sortable),
+            Self::None | Self::Bonferroni | Self::Sidak => {
+                unreachable!("non-ranking methods are handled before ordering")
+            }
         }
     }
 }

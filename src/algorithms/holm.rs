@@ -1,22 +1,28 @@
+use crate::Float;
 use crate::numeric::RoundTarget;
 use crate::numeric::exact::round_mul_usize;
 use crate::numeric::scale::mul_usize_exact;
 use crate::numeric::subnormal::prefix_len as subnormal_prefix_len;
-use crate::utils::{apply_sorted_iter, apply_sorted_slice};
-use crate::{Error, Float};
+use crate::pvalues::Sortable;
 
+use super::prune::prune_above;
 use super::scan::{clamp_one, max_non_nan};
 
-pub(crate) fn holm_slice<T: Float>(p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
-    apply_sorted_slice(p, explicit_n, holm_sorted::<T::Round>)
-}
-
-pub(crate) fn holm<'a, T, I>(iter: I, explicit_n: Option<usize>) -> Result<(), Error>
-where
-    T: Float + 'a,
-    I: Iterator<Item = &'a mut T>,
-{
-    apply_sorted_iter(iter, explicit_n, holm_sorted::<T::Round>)
+pub(crate) fn holm<T: Float>(mut input: Sortable<'_, T>) {
+    let n = input.n();
+    if n >= 2 {
+        // If at most `n / 2` finite p-values lie at or below `threshold > 2 / n`,
+        // the first excluded rank `k + 1` has multiplier `n - k >= n / 2`, so
+        // `(n - k) * p_(k+1) > 1` and every excluded value adjusts to `1.0`.
+        let threshold = (2.0 / (n as f64)) * (1.0 + 4.0 * f64::EPSILON);
+        let Some(remaining) = prune_above(input, threshold, n / 2, T::ONE) else {
+            return;
+        };
+        input = remaining;
+    }
+    if let Some(mut sorted) = input.sort() {
+        holm_sorted::<T::Round>(sorted.as_mut_slice(), n);
+    }
 }
 
 fn holm_sorted<R: RoundTarget>(sorted: &mut [f64], n: usize) {
@@ -69,7 +75,7 @@ mod tests {
     fn holm_enforces_step_down_cummax() {
         // 3 * 0.01 = 0.03; 2 * 0.012 = 0.024 -> held at 0.03; 1 * 0.04 = 0.04
         let mut got = [0.01_f64, 0.012, 0.04];
-        holm(got.iter_mut(), None).expect("valid p-values");
+        holm(Sortable::try_from_slice(&mut got, None).expect("valid"));
         let want = [0.03, 0.03, 0.04];
         for (g, w) in got.iter().zip(want) {
             assert!((g - w).abs() <= 1e-15, "got {g}, want {w}");
@@ -80,8 +86,63 @@ mod tests {
     fn holm_supports_n_greater_than_len() {
         // 5 * 0.1 = 0.5, 4 * 0.3 = 1.2 -> 1.0
         let mut padded = [0.1_f64, 0.3];
-        holm(padded.iter_mut(), Some(5)).expect("valid p-values");
+        holm(Sortable::try_from_slice(&mut padded, Some(5)).expect("valid"));
         assert!((padded[0] - 0.5).abs() <= 1e-15);
         assert_eq!(padded[1].to_bits(), 1.0_f64.to_bits());
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "construct matching f32 test slice from f64 inputs"
+    )]
+    fn holm_pruned_path_matches_full_sort_around_threshold() {
+        let base: alloc::vec::Vec<f64> = (0..800_usize)
+            .map(|i| match i {
+                10 => 0.000_5,
+                20 => 2.0 / 800.0,
+                30 => f64::from_bits((2.0 / 800.0_f64).to_bits() + 1),
+                40 => f64::NAN,
+                i if i % 2 == 0 => 0.5 + (i as f64) * 1e-4,
+                _ => 0.2 + (i as f64) * 1e-4,
+            })
+            .collect();
+        let mut values = base.clone();
+        let mut reference = base.clone();
+        holm(Sortable::try_from_slice(&mut values, None).expect("valid pruned holm"));
+        let input = Sortable::try_from_slice(&mut reference, None).expect("valid full holm");
+        let n = input.n();
+        if let Some(mut sorted) = input.sort() {
+            holm_sorted::<crate::numeric::RoundF64>(sorted.as_mut_slice(), n);
+        }
+        assert_eq!(
+            values
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<alloc::vec::Vec<_>>(),
+            reference
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<alloc::vec::Vec<_>>()
+        );
+
+        let mut values32: alloc::vec::Vec<f32> = base.iter().map(|&v| v as f32).collect();
+        let mut reference32 = values32.clone();
+        holm(Sortable::try_from_slice(&mut values32, None).expect("valid pruned f32 holm"));
+        let input = Sortable::try_from_slice(&mut reference32, None).expect("valid full f32 holm");
+        let n = input.n();
+        if let Some(mut sorted) = input.sort() {
+            holm_sorted::<crate::numeric::RoundF32>(sorted.as_mut_slice(), n);
+        }
+        assert_eq!(
+            values32
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<alloc::vec::Vec<_>>(),
+            reference32
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<alloc::vec::Vec<_>>()
+        );
     }
 }
