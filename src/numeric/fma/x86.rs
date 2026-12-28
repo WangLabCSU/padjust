@@ -21,6 +21,8 @@ pub(super) unsafe fn fma(a: f64, b: f64, c: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     #[test]
     fn x86_fma_matches_std_mul_add_on_rounding_boundaries() {
         if !std::is_x86_feature_detected!("fma") {

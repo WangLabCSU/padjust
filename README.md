@@ -17,7 +17,18 @@ leaving `NaN` values untouched and excluded from the default `n`. On slices,
 
 ## `no_std`
 
-`padjust` is `#![no_std]` (requiring `alloc`) out of the box on Rust 1.85 or later.
+`padjust` supports `#![no_std]` (requiring `alloc`) on Rust 1.85 or later. To
+use it without the standard library, disable the default `std` feature:
+
+```toml
+[dependencies]
+padjust = { version = "0.1", default-features = false }
+```
+
+The default `std` feature enables runtime CPU feature detection for hardware
+FMA instructions (`x86`/`x86_64` FMA and `AArch64` NEON). Without `std`,
+hardware FMA is used only when enabled at compile time via target features (for
+example, `-C target-feature=+fma` or `-C target-cpu=native`).
 
 ## Methods
 

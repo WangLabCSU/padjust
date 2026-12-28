@@ -2,7 +2,7 @@ mod private {
     use crate::numeric::{RoundF32, RoundF64, RoundTarget};
 
     pub trait Sealed: Copy + PartialOrd + Into<f64> {
-        type Bits: Ord;
+        type Bits: Ord + radsort::Key;
         type Round: RoundTarget;
 
         const ZERO: Self;
@@ -12,12 +12,6 @@ mod private {
         fn is_nan(self) -> bool;
         fn abs(self) -> Self;
         fn to_bits(self) -> Self::Bits;
-        /// Order-preserving 30-bit key (`0..=0x3ff0_0000`) for validated values
-        /// in `[0.0, 1.0]`.
-        fn top30_key(self) -> u32;
-        /// Refines any collisions left after sorting by [`Self::top30_key`].
-        /// No-op for `f32`, whose entire `[0.0, 1.0]` bit pattern fits in 30 bits.
-        fn refine_top30_order(order: &mut [u64], vals: &mut [f64], has_inversion: bool);
         /// Returns `Some(slice)` when `Self` is `f64`, enabling zero-allocation
         /// in-place adjustment on already-sorted `f64` slices.
         fn as_f64_slice_mut(slice: &mut [Self]) -> Option<&mut [f64]>;
@@ -55,14 +49,6 @@ mod private {
         }
 
         #[inline]
-        fn top30_key(self) -> u32 {
-            self.abs().to_bits()
-        }
-
-        #[inline]
-        fn refine_top30_order(_order: &mut [u64], _vals: &mut [f64], _has_inversion: bool) {}
-
-        #[inline]
         fn as_f64_slice_mut(_slice: &mut [Self]) -> Option<&mut [f64]> {
             None
         }
@@ -93,18 +79,6 @@ mod private {
         #[inline]
         fn to_bits(self) -> u64 {
             self.to_bits()
-        }
-
-        #[inline]
-        fn top30_key(self) -> u32 {
-            (self.abs().to_bits() >> 32) as u32
-        }
-
-        #[inline]
-        fn refine_top30_order(order: &mut [u64], vals: &mut [f64], has_inversion: bool) {
-            if has_inversion {
-                crate::utils::tie_break_top30_vals(order, vals);
-            }
         }
 
         #[inline]

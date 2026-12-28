@@ -16,7 +16,13 @@
 //! Bioconductor `lambda` grid and cubic smoothing spline weights are treated as
 //! exact `f64` constants with exact arithmetic thereafter.
 //!
-//! The crate supports `no_std` with `alloc`.
+//! # `no_std`
+//!
+//! `padjust` supports `#![no_std]` (requiring `alloc`) when default features
+//! are disabled (`default-features = false`). The default `std` feature
+//! enables runtime CPU feature detection for hardware FMA instructions
+//! (`x86`/`x86_64` FMA and `AArch64` NEON); without `std`, hardware FMA is
+//! used only when enabled at compile time via target features.
 //!
 //! # Methods
 //!
@@ -273,7 +279,7 @@
 #![warn(missing_docs)]
 
 extern crate alloc;
-#[cfg(test)]
+#[cfg(feature = "std")]
 extern crate std;
 
 use alloc::borrow::ToOwned;
@@ -673,6 +679,8 @@ impl FromStr for Method {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use alloc::string::ToString;
     use alloc::vec;
     use alloc::vec::Vec;

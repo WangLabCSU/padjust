@@ -21,6 +21,8 @@ pub(super) unsafe fn fma(a: f64, b: f64, c: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     #[test]
     fn aarch64_fma_matches_std_mul_add_on_rounding_boundaries() {
         if !std::arch::is_aarch64_feature_detected!("neon") {

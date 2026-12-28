@@ -1,57 +1,57 @@
 // Exclude NEON kernels on soft-float AArch64 targets, which disallow
 // `#[target_feature(enable = "neon")]` (rust-lang/rust#134375).
-#[cfg(all(
-    target_arch = "aarch64",
-    not(target_abi = "softfloat"),
-    any(test, target_feature = "neon")
-))]
+#[cfg(all(target_arch = "aarch64", not(target_abi = "softfloat")))]
 mod aarch64;
-#[cfg(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    any(test, target_feature = "fma")
-))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86;
 
-/// Evaluates `a * b + c` with a single IEEE 754 rounding using a compile-time
-/// hardware FMA instruction when enabled by the target, or returns `None` so
-/// callers can take their fast non-FMA path without software-FMA overhead.
+/// Evaluates `a * b + c` with a single IEEE 754 rounding using a hardware FMA
+/// instruction when available, or returns `None` so callers can take their
+/// fast non-FMA path without software-FMA overhead.
 ///
-/// - On `aarch64+neon` (hard-float) and `x86`/`x86_64` built with `+fma`,
-///   compiles unconditionally to `Some(fmadd/vfmadd)`.
-/// - On all other targets, compiles unconditionally to `None`.
+/// With the `std` feature enabled, detects `x86`/`x86_64` FMA and `AArch64`
+/// NEON at runtime. Without `std`, relies on compile-time `target_feature`
+/// flags.
 #[inline]
 #[allow(
     clippy::unnecessary_wraps,
-    reason = "returns Some on targets with compile-time FMA and None otherwise"
+    reason = "returns Some when hardware FMA is available and None otherwise"
 )]
 pub(crate) fn fma(a: f64, b: f64, c: f64) -> Option<f64> {
-    #[cfg(all(
-        any(target_arch = "x86", target_arch = "x86_64"),
-        target_feature = "fma"
-    ))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        // SAFETY: compile-time `target_feature = "fma"` guarantees FMA support.
-        Some(unsafe { x86::fma(a, b, c) })
+        #[cfg(feature = "std")]
+        let has_fma = std::is_x86_feature_detected!("fma");
+        #[cfg(not(feature = "std"))]
+        let has_fma = cfg!(target_feature = "fma");
+
+        if has_fma {
+            // SAFETY: `has_fma` verified FMA support.
+            Some(unsafe { x86::fma(a, b, c) })
+        } else {
+            None
+        }
     }
-    #[cfg(all(
-        target_arch = "aarch64",
-        not(target_abi = "softfloat"),
-        target_feature = "neon"
-    ))]
+
+    #[cfg(all(target_arch = "aarch64", not(target_abi = "softfloat")))]
     {
-        // SAFETY: compile-time `target_feature = "neon"` guarantees AArch64 FMA support.
-        Some(unsafe { aarch64::fma(a, b, c) })
+        #[cfg(feature = "std")]
+        let has_neon = std::arch::is_aarch64_feature_detected!("neon");
+        #[cfg(not(feature = "std"))]
+        let has_neon = cfg!(target_feature = "neon");
+
+        if has_neon {
+            // SAFETY: `has_neon` verified AArch64 NEON/FP support.
+            Some(unsafe { aarch64::fma(a, b, c) })
+        } else {
+            None
+        }
     }
+
     #[cfg(not(any(
-        all(
-            any(target_arch = "x86", target_arch = "x86_64"),
-            target_feature = "fma"
-        ),
-        all(
-            target_arch = "aarch64",
-            not(target_abi = "softfloat"),
-            target_feature = "neon"
-        ),
+        target_arch = "x86",
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", not(target_abi = "softfloat")),
     )))]
     {
         let _ = (a, b, c);
@@ -61,6 +61,8 @@ pub(crate) fn fma(a: f64, b: f64, c: f64) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::fma;
 
     #[test]
