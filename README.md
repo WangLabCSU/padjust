@@ -60,18 +60,11 @@ comparison counts.
 ```rust
 use padjust::Method;
 
-// BH: exact `0.375 * 6 / 5 = 0.45` (`0.375 = 3/8` is exact in `f64`).
-// R (`stats::p.adjust`) and Python (`statsmodels`) both return `0.44999999999999996`.
-let mut bh = [0.375_f64; 5];
+// BH: exact `0.75 * 6 / 5 = 0.9` (`0.75 = 3/4` is exact in `f64`).
+// R (`stats::p.adjust`) and Python (`statsmodels`) both return `0.89999999999999991`.
+let mut bh = [0.75_f64; 5];
 Method::BH.adjust_with_n(&mut bh, 6).unwrap();
-assert_eq!(bh[4], 0.45);
-
-// Šidák: exact `1 - (1 - 1e-12)^10` rounds to `9.999999999955e-12`.
-// R (`multtest`) returns `9.999778782798785e-12`;
-// Python (`statsmodels`) returns `9.999999999954999e-12`.
-let mut sidak = [1e-12_f64];
-Method::Sidak.adjust_with_n(&mut sidak, 10).unwrap();
-assert_eq!(sidak[0], 9.999_999_999_955e-12);
+assert_eq!(bh[4], 0.9);
 ```
 
 ## Usage

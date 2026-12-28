@@ -1,6 +1,6 @@
 mod float;
 mod sealed;
-mod sort;
+mod sorted;
 mod validate;
 
 use alloc::vec::Vec;
@@ -13,7 +13,7 @@ use self::validate::{
 };
 
 pub use self::float::Float;
-pub(crate) use self::sort::Sorted;
+pub(crate) use self::sorted::Sorted;
 
 /// Read-only view of validated p-value storage.
 #[derive(Clone, Copy)]

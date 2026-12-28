@@ -9,8 +9,9 @@ use super::Float;
 /// avoiding LLVM full-unroll register spills.
 const SCAN_BLOCK_LEN: usize = 2048;
 
+#[allow(unreachable_pub)] // Required to be `pub` by `Sealed::sort_*`; Rust 1.85–1.86 warns `unreachable_pub`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Order {
+pub enum Order {
     Ascending,
     Descending,
     Unsorted,

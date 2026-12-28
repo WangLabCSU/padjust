@@ -10,28 +10,30 @@ use super::scan::cummin_two_float_ratio;
 
 pub(crate) fn benjamini_yekutieli<T: Float>(mut input: Sortable<'_, T>) {
     let m = input.len();
+    if m == 0 {
+        return;
+    }
     let n = input.n();
+    let harmonic = Harmonic::new(n);
     if n > 1 {
         // Every finite p-value has rank `j <= m`, so any `p > m / (n * H_n)`
         // satisfies `(n * H_n / j) * p > 1` unconditionally and cannot pull the
         // reverse cumulative minimum below `1.0`.
-        let scale_hi = Harmonic::new(n).scale().hi();
-        let threshold = ((m as f64) / scale_hi) * (1.0 + 8.0 * f64::EPSILON);
+        let threshold = ((m as f64) / harmonic.scale().hi()) * (1.0 + 8.0 * f64::EPSILON);
         let Some(remaining) = prune_above(input, threshold, m, T::ONE) else {
             return;
         };
         input = remaining;
     }
     if let Some(mut sorted) = input.sort() {
-        benjamini_yekutieli_impl::<T::Round>(sorted.as_mut_slice(), n);
+        benjamini_yekutieli_impl::<T::Round>(sorted.as_mut_slice(), &harmonic);
     }
 }
 
-fn benjamini_yekutieli_impl<R: RoundTarget>(sorted: &mut [f64], n: usize) {
+fn benjamini_yekutieli_impl<R: RoundTarget>(sorted: &mut [f64], harmonic: &Harmonic) {
     if sorted.last().is_none_or(|&s| s == 0.0) {
         return;
     }
-    let harmonic = Harmonic::new(n);
     cummin_two_float_ratio::<R, _>(
         sorted,
         1.0,
@@ -134,9 +136,9 @@ mod tests {
             Sortable::try_from_slice(&mut values, Some(1000)).expect("valid pruned by"),
         );
         let input = Sortable::try_from_slice(&mut reference, Some(1000)).expect("valid full by");
-        let n = input.n();
+        let harmonic = Harmonic::new(input.n());
         if let Some(mut sorted) = input.sort() {
-            benjamini_yekutieli_impl::<crate::numeric::RoundF64>(sorted.as_mut_slice(), n);
+            benjamini_yekutieli_impl::<crate::numeric::RoundF64>(sorted.as_mut_slice(), &harmonic);
         }
         assert_eq!(
             values
@@ -156,9 +158,9 @@ mod tests {
         );
         let input =
             Sortable::try_from_slice(&mut reference32, Some(1000)).expect("valid full f32 by");
-        let n = input.n();
+        let harmonic = Harmonic::new(input.n());
         if let Some(mut sorted) = input.sort() {
-            benjamini_yekutieli_impl::<crate::numeric::RoundF32>(sorted.as_mut_slice(), n);
+            benjamini_yekutieli_impl::<crate::numeric::RoundF32>(sorted.as_mut_slice(), &harmonic);
         }
         assert_eq!(
             values32
