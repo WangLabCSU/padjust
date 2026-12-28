@@ -253,4 +253,26 @@ mod tests {
         qvalue_at_lambda::<RoundF64>(&mut sorted, n + 1, n, f64::EPSILON / 8.0);
         assert_eq!(sorted[0].to_bits(), 0.05_f64.to_bits() + 1);
     }
+
+    #[test]
+    fn qvalue_at_lambda_fast_preserves_mixed_signed_zero_bits() {
+        // `w = 1, n = 4, lambda = 0.5` => `pi0 = 0.5`; rank 4: `0.75 * 2 / 4 = 0.375`, rank 3: `0.375 * 2 / 3 = 0.25`.
+        let mut sorted = [0.0_f64, -0.0, 0.375, 0.75];
+        qvalue_at_lambda::<RoundF64>(&mut sorted, 4, 1, 0.5);
+        assert_eq!(
+            sorted.map(f64::to_bits),
+            [0.0_f64, -0.0, 0.25, 0.375].map(f64::to_bits)
+        );
+    }
+
+    #[test]
+    fn qvalue_at_lambda_slow_preserves_mixed_signed_zero_bits() {
+        // `lambda = 0.0` takes `qvalue_at_lambda_slow`; `w = 2, n = 4` => `pi0 = 0.5`.
+        let mut sorted = [0.0_f64, -0.0, 0.375, 0.75];
+        qvalue_at_lambda::<RoundF64>(&mut sorted, 4, 2, 0.0);
+        assert_eq!(
+            sorted.map(f64::to_bits),
+            [0.0_f64, -0.0, 0.25, 0.375].map(f64::to_bits)
+        );
+    }
 }

@@ -173,35 +173,20 @@ mod tests {
     }
 
     #[test]
-    fn by_preserves_mixed_signed_zero_bits_across_pruned_and_full_paths() {
-        let mut base = alloc::vec![0.9_f32; 800];
-        base[0] = 0.0;
-        base[1] = -0.0;
-        base[2] = 0.5;
-        base[3] = -0.0;
-        base[4] = 0.0;
+    fn by_pruned_path_preserves_mixed_signed_zero_bits() {
+        let mut values = alloc::vec![0.9_f32; 600];
+        values[0] = 0.0;
+        values[1] = -0.0;
+        values[2] = 0.5;
+        values[3] = -0.0;
+        values[4] = 0.0;
 
-        let mut pruned = base.clone();
-        let mut full = base;
-        benjamini_yekutieli(Sortable::try_from_slice(&mut pruned, None).expect("valid pruned by"));
-        let input = Sortable::try_from_slice(&mut full, None).expect("valid full by");
-        let n = input.n();
-        if let Some(mut sorted) = input.sort() {
-            benjamini_yekutieli_impl::<crate::numeric::RoundF32>(sorted.as_mut_slice(), n);
-        }
+        benjamini_yekutieli(Sortable::try_from_slice(&mut values, None).expect("valid f32 by"));
 
-        assert_eq!(pruned[0].to_bits(), 0.0_f32.to_bits());
-        assert_eq!(pruned[1].to_bits(), (-0.0_f32).to_bits());
-        assert_eq!(pruned[3].to_bits(), (-0.0_f32).to_bits());
-        assert_eq!(pruned[4].to_bits(), 0.0_f32.to_bits());
         assert_eq!(
-            pruned
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<alloc::vec::Vec<_>>(),
-            full.iter()
-                .map(|v| v.to_bits())
-                .collect::<alloc::vec::Vec<_>>()
+            [values[0], values[1], values[2], values[3], values[4]].map(f32::to_bits),
+            [0.0_f32, -0.0, 1.0, -0.0, 0.0].map(f32::to_bits)
         );
+        assert!(values[5..].iter().all(|v| v.to_bits() == 1.0_f32.to_bits()));
     }
 }

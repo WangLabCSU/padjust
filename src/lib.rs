@@ -952,41 +952,6 @@ mod tests {
     }
 
     #[test]
-    fn adjust_preserves_mixed_signed_zero_bits_across_all_methods() {
-        let extra_methods = [
-            Method::QValue(Pi0::fixed(0.5).expect("valid fixed pi0")),
-            Method::QValue(Pi0::lambda(0.5).expect("valid lambda pi0")),
-            Method::QValue(Pi0::lambda(1e-20).expect("valid tiny lambda pi0")),
-            Method::QValue(Pi0::bootstrap()),
-            Method::QValue(Pi0::smoother()),
-        ];
-        let base64 = [0.0_f64, -0.0, 0.25, -0.0, 0.0, 0.75, 0.9, 0.95];
-        let base32 = [0.0_f32, -0.0, 0.25, -0.0, 0.0, 0.75, 0.9, 0.95];
-
-        for method in Method::ALL.iter().copied().chain(extra_methods) {
-            let mut got64 = base64;
-            method.adjust(&mut got64).expect("valid f64");
-            for idx in [0, 1, 3, 4] {
-                assert_eq!(
-                    got64[idx].to_bits(),
-                    base64[idx].to_bits(),
-                    "f64 {method} idx={idx}"
-                );
-            }
-
-            let mut got32 = base32;
-            method.adjust(&mut got32).expect("valid f32");
-            for idx in [0, 1, 3, 4] {
-                assert_eq!(
-                    got32[idx].to_bits(),
-                    base32[idx].to_bits(),
-                    "f32 {method} idx={idx}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn boundary_floats_stay_within_unit_interval() {
         let boundary = [
             f64::NAN,

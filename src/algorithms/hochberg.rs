@@ -88,4 +88,14 @@ mod tests {
         assert!((padded[0] - 0.25).abs() <= 1e-15);
         assert_eq!(padded[1].to_bits(), 1.0_f64.to_bits());
     }
+
+    #[test]
+    fn hochberg_preserves_mixed_signed_zero_bits() {
+        let mut sorted = [0.0_f64, -0.0, 0.25];
+        hochberg_sorted::<crate::numeric::RoundF64>(&mut sorted, 3);
+        assert_eq!(
+            sorted.map(f64::to_bits),
+            [0.0_f64, -0.0, 0.25].map(f64::to_bits)
+        );
+    }
 }

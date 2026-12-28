@@ -220,3 +220,35 @@ fn cummin_two_float_subnormal<const LARGE: bool, R: RoundTarget, F: FnMut(f64, u
         *slot = running_min;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::numeric::RoundF64;
+
+    #[test]
+    fn cummin_ratio_preserves_mixed_signed_zero_bits() {
+        let mut sorted = [0.0_f64, -0.0, 0.25];
+        cummin_ratio::<RoundF64>(&mut sorted, 3);
+        assert_eq!(
+            sorted.map(f64::to_bits),
+            [0.0_f64, -0.0, 0.25].map(f64::to_bits)
+        );
+    }
+
+    #[test]
+    fn cummin_two_float_ratio_preserves_mixed_signed_zero_bits() {
+        let mut sorted = [0.0_f64, -0.0, 0.25];
+        cummin_two_float_ratio::<RoundF64, _>(
+            &mut sorted,
+            1.0,
+            TwoFloat::from(3.0),
+            64.0,
+            |p, _| p,
+        );
+        assert_eq!(
+            sorted.map(f64::to_bits),
+            [0.0_f64, -0.0, 0.25].map(f64::to_bits)
+        );
+    }
+}

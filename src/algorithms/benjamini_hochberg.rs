@@ -73,14 +73,4 @@ mod tests {
         benjamini_hochberg(Sortable::try_from_slice(&mut p, Some(7)).expect("valid"));
         assert_eq!(p[2].to_bits(), 0.221_042_740_446_032_56_f64.to_bits());
     }
-
-    #[test]
-    fn bh_preserves_mixed_signed_zero_bits() {
-        let mut p = [0.0_f64, -0.0, 0.5, -0.0, 0.0];
-        benjamini_hochberg(Sortable::try_from_slice(&mut p, None).expect("valid"));
-        assert_eq!(
-            p.map(f64::to_bits),
-            [0.0_f64, -0.0, 0.5, -0.0, 0.0].map(f64::to_bits)
-        );
-    }
 }

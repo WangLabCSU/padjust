@@ -241,4 +241,17 @@ mod tests {
             assert_eq!(g.to_bits(), e.to_bits(), "mismatch at rank {}", i + 1);
         }
     }
+
+    #[test]
+    fn qvalue_smoother_exact_loop_preserves_mixed_signed_zero_bits() {
+        // `counts[k - 1] = 20 - k` with `n = 40` yields `pi0_smoother ≈ 0.5`,
+        // so ranks 3–4 cap at `pi0_smoother` while leading `0.0` and `-0.0` keep their sign bits.
+        let counts: [usize; super::super::grid::GRID_LEN] = core::array::from_fn(|j| 19 - j);
+        let mut sorted = [0.0_f64, -0.0, 0.5, 0.9];
+        qvalue_smoother_exact_loop::<RoundF64>(&mut sorted, &counts, 40);
+        assert_eq!(sorted[0].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(sorted[1].to_bits(), (-0.0_f64).to_bits());
+        assert!((sorted[2] - 0.5).abs() < 1e-12);
+        assert_eq!(sorted[2].to_bits(), sorted[3].to_bits());
+    }
 }

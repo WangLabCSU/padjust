@@ -444,4 +444,12 @@ mod tests {
         two_stage_bh(Sortable::try_from_slice(&mut bh, Some(n)).expect("valid"));
         assert_eq!(bh[7].to_bits(), third.to_bits());
     }
+
+    #[test]
+    fn two_stage_bh_preserves_mixed_signed_zero_bits() {
+        // Stage 1 rejects both zeros (`r1 = 2`, `m0 = 1`), so rank 3 scales to `0.75 * 1 / 3 = 0.25`.
+        let mut p = [0.0_f64, -0.0, 0.75];
+        two_stage_bh(Sortable::try_from_slice(&mut p, None).expect("valid"));
+        assert_eq!(p.map(f64::to_bits), [0.0_f64, -0.0, 0.25].map(f64::to_bits));
+    }
 }

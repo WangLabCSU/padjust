@@ -360,3 +360,55 @@ fn refine_tied_f64_run<S: Borrow<f64>>(slots: &[S], run: &mut [(u32, u32)]) {
         radsort::sort_by_key(run, |&(low, _)| low);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    #[test]
+    fn f32_count_slice_sums_across_chunks() {
+        let mut data = vec![0.5_f32; (1 << 20) + 3];
+        data[0] = 0.1;
+        data[1 << 20] = 0.1;
+        data[(1 << 20) + 2] = 0.1;
+        assert_eq!(f32::count_slice(&data, |v| v <= 0.2), 3);
+    }
+
+    #[test]
+    fn f64_count_slice_counts_matching_elements() {
+        let data = [0.1_f64, 0.5, 0.2, f64::NAN, 0.0];
+        assert_eq!(f64::count_slice(&data, |v| v <= 0.2), 3);
+    }
+
+    #[test]
+    fn f32_radix_order_preserves_signed_zero_bits_and_tie_order() {
+        let input = [0.5_f32, -0.0, 0.0, 0.25];
+        let RadixOrder::Sorted { order, values } = f32::radix_order(&input, 4) else {
+            panic!("expected sorted f32 radix order");
+        };
+        let indices: Vec<u32> = order.iter().map(|&(_, idx)| idx).collect();
+        assert_eq!(indices, [1, 2, 3, 0]);
+        assert_eq!(
+            values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            [-0.0_f64, 0.0, 0.25, 0.5].map(f64::to_bits)
+        );
+    }
+
+    #[test]
+    fn f64_radix_order_returns_all_zero_for_signed_zeros_and_nans() {
+        assert!(matches!(
+            f64::radix_order(&[-0.0_f64, 0.0, f64::NAN], 2),
+            RadixOrder::AllZero
+        ));
+    }
+
+    #[test]
+    fn f64_radix_order_returns_uniform_when_all_finite_values_match() {
+        match f64::radix_order(&[0.25_f64, f64::NAN, 0.25], 2) {
+            RadixOrder::Uniform(v) => assert_eq!(v.to_bits(), 0.25_f64.to_bits()),
+            other => panic!("expected Uniform(0.25), got {other:?}"),
+        }
+    }
+}

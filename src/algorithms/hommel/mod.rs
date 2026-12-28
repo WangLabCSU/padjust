@@ -373,6 +373,16 @@ mod tests {
         assert_eq!(p.map(f64::to_bits), [below_one, 1.0].map(f64::to_bits));
     }
 
+    #[test]
+    fn hommel_preserves_mixed_signed_zero_bits() {
+        let mut sorted = [0.0_f64, -0.0, 0.25];
+        hommel_impl::<crate::numeric::RoundF64>(&mut sorted, 3);
+        assert_eq!(
+            sorted.map(f64::to_bits),
+            [0.0_f64, -0.0, 0.25].map(f64::to_bits)
+        );
+    }
+
     fn unit_and_subnormals(max_len: usize) -> impl Strategy<Value = Vec<f64>> {
         let elem = prop_oneof![
             8 => 0.0_f64..=1.0_f64,
