@@ -12,7 +12,6 @@ name = "_padjust"
 crate-type = ["staticlib"]
 
 [dependencies]
-extendr-api = { version = "0.8", default-features = false, features = ["result_list"] }
 padjust = { version = "0.2", features = ["std"] }
 thiserror = { version = "2", default-features = false }
 

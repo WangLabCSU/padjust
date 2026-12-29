@@ -63,7 +63,7 @@ padjust <- function(p, method = NULL, n = NULL,
     }
   }
 
-  out <- rust_call("padjust", p, method, n, pi0, lambda)
+  out <- .Call(c_padjust, p, method, n, pi0, lambda)
   if (!is.null(nm)) {
     names(out) <- nm
   }

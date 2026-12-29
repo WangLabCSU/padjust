@@ -84,6 +84,26 @@ test_that("qvalue rejects abbreviations, case variants and unknown pi0 names", {
   }
 })
 
+test_that("padjust preserves names from custom S3 names() methods", {
+  registerS3method(
+    "names",
+    "padjust_test_s3",
+    function(x) paste0("p", seq_along(x)),
+    envir = environment()
+  )
+  x <- structure(c(0.01, 0.04), class = "padjust_test_s3")
+  got <- padjust(x, method = "bonferroni")
+  expect_identical(got, c(p1 = 0.02, p2 = 0.08))
+})
+
+test_that("direct .Call to c_padjust does not mutate input vector in place", {
+  x <- c(0.01, 0.04)
+  sym <- get("c_padjust", envir = asNamespace("padjust"))
+  got <- .Call(sym, x, "bonferroni", NULL, NULL, NULL)
+  expect_identical(got, c(0.02, 0.08))
+  expect_identical(x, c(0.01, 0.04))
+})
+
 test_that("padjust rejects invalid arguments cleanly", {
   expect_error(padjust(c(0.01, 1.2, 0.04), "holm"), "index 1")
   expect_error(padjust(c(0.01, 0.05), "BH", n = 1), "at least the number of non-NaN")

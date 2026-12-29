@@ -132,8 +132,7 @@ jobs:
         run: |
           cargo fmt --manifest-path r/src/rust/Cargo.toml -- --check
           cargo clippy --manifest-path r/src/rust/Cargo.toml --all-targets -- -D warnings
-          R_LIB="$(R RHOME)/lib"
-          RUSTFLAGS="-L ${R_LIB} -C link-arg=-Wl,-rpath,${R_LIB}" cargo test --manifest-path r/src/rust/Cargo.toml
+          cargo test --manifest-path r/src/rust/Cargo.toml
       - uses: r-lib/actions/check-r-package@v2
         with:
           working-directory: r
