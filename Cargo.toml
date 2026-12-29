@@ -3,6 +3,7 @@ name = "padjust"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
+authors = ["Yun <pengyun.me@outlook.com>"]
 description = "Multiple-testing p-value adjustment in Rust"
 license = "MIT"
 readme = "README.md"
