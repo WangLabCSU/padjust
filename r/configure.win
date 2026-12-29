@@ -1,14 +1,11 @@
 #!/bin/sh
 
-# Even when `cargo` is on `PATH`, `rustc` might not in some cases. This adds
-# ~/.cargo/bin to PATH to address such cases. Note that is not always available
-# (e.g. or on Ubuntu with Rust installed via APT).
+# Add ~/.cargo/bin to PATH if present (e.g. rustup installations).
 if [ -d "${HOME}/.cargo/bin" ]; then
   export PATH="${PATH}:${HOME}/.cargo/bin"
 fi
 
 CARGO_VERSION="$(cargo --version)"
-
 if [ $? -ne 0 ]; then
   echo "-------------- ERROR: CONFIGURATION FAILED --------------------"
   echo ""
@@ -18,138 +15,218 @@ if [ $? -ne 0 ]; then
   echo "https://www.rust-lang.org/tools/install"
   echo ""
   echo "---------------------------------------------------------------"
-
   exit 1
 fi
 
-# There's a little chance that rustc is not available on PATH while cargo is.
-# So, just ignore the error case.
 RUSTC_VERSION="$(rustc --version || true)"
-
-# Report the version of Rustc to comply with the CRAN policy
 echo "using Rust package manager: '${CARGO_VERSION}'"
 echo "using Rust compiler: '${RUSTC_VERSION}'"
 
-# All configure.args passed from R CMD INSTALL
-CONFIG_ARGS="$@"
-
-# Uppercase package name for env vars
-R_PACKAGE_NAME_UPPER=$(printf '%s' "$R_PACKAGE_NAME" | tr '[:lower:]' '[:upper:]')
-
-# Initialize flags
-HAS_FEATURES=0
-HAS_PROFILE=0
-HAS_TARGET=0
-TARGET=""
-INPUT_PROFILE=""
-
-prev_arg=""
-
-for arg in $CONFIG_ARGS; do
-  case "$arg" in
-    -F*)
-      HAS_FEATURES=1
-      prev_arg=""
-      ;;
-    --features*)
-      HAS_FEATURES=1
-      prev_arg=""
-      ;;
-    --profile=*)
-      HAS_PROFILE=1
-      INPUT_PROFILE="${arg#--profile=}"
-      prev_arg=""
-      ;;
-    --profile*)
-      HAS_PROFILE=1
-      prev_arg="--profile"
-      continue
-      ;;
-    --target=*)
-      HAS_TARGET=1
-      TARGET="${arg#--target=}"
-      prev_arg=""
-      ;;
-    --target)
-      HAS_TARGET=1
-      prev_arg="--target"  # mark that next arg is the value
-      continue
-      ;;
-    --*)
-      prev_arg="" # reset
-      ;;
-    *)
-      # if previous argument was --target or --profile, current arg is its value
-      if [ "$prev_arg" = "--target" ]; then
-        TARGET="$arg"
-      elif [ "$prev_arg" = "--profile" ]; then
-        INPUT_PROFILE="$arg"
-      fi
-      prev_arg="" # reset
+require_value() {
+  case "$2" in
+    ""|-*)
+      echo "ERROR: option '$1' requires a non-empty value" >&2
+      exit 1
       ;;
   esac
+}
+
+# Format any argument as a single Make-safe + POSIX-sh-safe shell token.
+# Always preserves spaces, `'`, `"`, `$`, `#`, `&`, `|`, `\`, and glob chars.
+quote_make_sh() {
+  case "$1" in
+    ""|*[!A-Za-z0-9_./:=,@+-]*)
+      escaped=$(printf '%s' "$1" | sed -e "s/'/'\\\\''/g" -e 's/\$/\$\$/g' -e 's/#/\\#/g')
+      printf "'%s'" "$escaped"
+      ;;
+    *)
+      printf '%s' "$1"
+      ;;
+  esac
+}
+
+append_cargo_arg() {
+  formatted=$(quote_make_sh "$1")
+  if [ -z "$CONFIG_ARGS" ]; then
+    CONFIG_ARGS="$formatted"
+  else
+    CONFIG_ARGS="$CONFIG_ARGS $formatted"
+  fi
+}
+
+sed_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/&/\\&/g' -e 's/|/\\|/g'
+}
+
+R_PACKAGE_NAME_UPPER=$(printf '%s' "${R_PACKAGE_NAME:-}" | tr '[:lower:]' '[:upper:]')
+
+CONFIG_ARGS=""
+TARGET=""
+TARGET_DIR=""
+PROFILE=""
+HAS_FEATURES=0
+
+prev_arg=""
+skip_next=0
+
+for arg in "$@"; do
+  if [ "$skip_next" -eq 1 ]; then
+    skip_next=0
+    prev_arg=""
+    continue
+  fi
+
+  if [ -n "$prev_arg" ]; then
+    require_value "$prev_arg" "$arg"
+    case "$prev_arg" in
+      --target-dir)
+        TARGET_DIR="$arg"
+        prev_arg=""
+        continue
+        ;;
+      --target) TARGET="$arg" ;;
+      --profile) PROFILE="$arg" ;;
+    esac
+    append_cargo_arg "$arg"
+    prev_arg=""
+    continue
+  fi
+
+  # Filter out standard autotools / cross-compiler flags so they are not
+  # forwarded to `cargo build`.
+  case "$arg" in
+    # Named GNU directories only, so Cargo's `--target-dir` / `--artifact-dir` are untouched.
+    --build=*|--host=*|--prefix=*|--exec-prefix=*|--srcdir=*|--cache-file=*|\
+    --bindir=*|--sbindir=*|--libexecdir=*|--sysconfdir=*|--sharedstatedir=*|\
+    --localstatedir=*|--libdir=*|--includedir=*|--datarootdir=*|--datadir=*|\
+    --infodir=*|--localedir=*|--mandir=*|--docdir=*|--htmldir=*|--dvidir=*|\
+    --pdfdir=*|--psdir=*|\
+    --enable-*|--disable-*|--with-*|--without-*|\
+    --config-cache|--no-create|--no-recursion|--silent|-C)
+      continue
+      ;;
+    # Autoconf cache variables and positional compiler/linker env assignments.
+    ac_cv_*=*|gl_cv_*=*|CC=*|CXX=*|CFLAGS=*|CXXFLAGS=*|CPPFLAGS=*|LDFLAGS=*|\
+    AR=*|RANLIB=*|NM=*|STRIP=*|PKG_CONFIG*=*)
+      continue
+      ;;
+    --build|--host|--prefix|--exec-prefix|--srcdir|--cache-file|\
+    --bindir|--sbindir|--libexecdir|--sysconfdir|--sharedstatedir|\
+    --localstatedir|--libdir|--includedir|--datarootdir|--datadir|\
+    --infodir|--localedir|--mandir|--docdir|--htmldir|--dvidir|\
+    --pdfdir|--psdir)
+      prev_arg="$arg"
+      skip_next=1
+      continue
+      ;;
+    # Override Makevars TARGET_DIR instead of forwarding a duplicate `--target-dir`.
+    --target-dir=*)
+      val="${arg#--target-dir=}"
+      require_value "--target-dir" "$val"
+      TARGET_DIR="$val"
+      continue
+      ;;
+    --target-dir)
+      prev_arg="--target-dir"
+      continue
+      ;;
+    -F|--features)
+      HAS_FEATURES=1
+      prev_arg="$arg"
+      ;;
+    --features=*)
+      require_value "--features" "${arg#--features=}"
+      HAS_FEATURES=1
+      ;;
+    -F*)
+      HAS_FEATURES=1
+      ;;
+    -r|--release)
+      PROFILE="release"
+      ;;
+    --profile=*)
+      PROFILE="${arg#--profile=}"
+      require_value "--profile" "$PROFILE"
+      ;;
+    --profile)
+      prev_arg="--profile"
+      ;;
+    --target=*)
+      TARGET="${arg#--target=}"
+      require_value "--target" "$TARGET"
+      ;;
+    --target)
+      prev_arg="--target"
+      ;;
+    --config=*)
+      require_value "--config" "${arg#--config=}"
+      ;;
+    --config)
+      prev_arg="--config"
+      ;;
+  esac
+
+  append_cargo_arg "$arg"
 done
 
-# Handle target override
-if [ -z "$TARGET" ]; then
-  TARGET="x86_64-pc-windows-gnu"
-  # Add target to CONFIG_ARGS for cargo
-  if [ "$HAS_TARGET" -eq 0 ]; then
-    # insert --target to the arguments
-    if [ -z "$CONFIG_ARGS" ]; then
-      CONFIG_ARGS="--target ${TARGET}"
-    else
-      CONFIG_ARGS="$CONFIG_ARGS --target ${TARGET}"
-    fi
-  fi
+if [ -n "$prev_arg" ]; then
+  echo "ERROR: option '${prev_arg}' requires a non-empty value" >&2
+  exit 1
 fi
 
-# Handle profile override
-if [ -z "$INPUT_PROFILE" ]; then
-  PROFILE_VAR="${R_PACKAGE_NAME_UPPER}_PROFILE"
-  eval "PROFILE=\${$PROFILE_VAR}"
+# Resolve default target (respect CARGO_BUILD_TARGET, then detect Windows ARM64 vs x86_64).
+if [ -z "$TARGET" ]; then
+  if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
+    TARGET="${CARGO_BUILD_TARGET}"
+  else
+    case "$(uname -m 2>/dev/null || true)" in
+      aarch64|arm64|ARM64) TARGET="aarch64-pc-windows-gnullvm" ;;
+      *) TARGET="x86_64-pc-windows-gnu" ;;
+    esac
+  fi
+  append_cargo_arg "--target"
+  append_cargo_arg "$TARGET"
+fi
+
+# Resolve default profile.
+if [ -z "$PROFILE" ]; then
+  if [ -n "$R_PACKAGE_NAME_UPPER" ]; then
+    eval "PROFILE=\${${R_PACKAGE_NAME_UPPER}_PROFILE:-}"
+  fi
   if [ -z "$PROFILE" ]; then
     if [ "${DEBUG}" = "true" ]; then
-      PROFILE=dev
+      PROFILE="dev"
     else
-      PROFILE=release
+      PROFILE="release"
     fi
   fi
-  # Add profile to CONFIG_ARGS for cargo
-  if [ "$HAS_PROFILE" -eq 0 ]; then
-    # insert --profile to the arguments
-    if [ -z "$CONFIG_ARGS" ]; then
-      CONFIG_ARGS="--profile $PROFILE"
-    else
-      CONFIG_ARGS="$CONFIG_ARGS --profile $PROFILE"
-    fi
-  fi
-else
-  PROFILE="${INPUT_PROFILE}"
+  append_cargo_arg "--profile"
+  append_cargo_arg "$PROFILE"
 fi
 
-# Handle features override
-if [ "$HAS_FEATURES" -eq 0 ]; then
-  FEATURES_VAR="${R_PACKAGE_NAME_UPPER}_FEATURES"
-  eval "FEATURES=\${$FEATURES_VAR}"
-  # Add features to CONFIG_ARGS for cargo
+# Resolve default features from <PKG>_FEATURES.
+if [ "$HAS_FEATURES" -eq 0 ] && [ -n "$R_PACKAGE_NAME_UPPER" ]; then
+  eval "FEATURES=\${${R_PACKAGE_NAME_UPPER}_FEATURES:-}"
   if [ -n "$FEATURES" ]; then
-    if [ -z "$CONFIG_ARGS" ]; then
-      CONFIG_ARGS="--features $FEATURES"
-    else
-      CONFIG_ARGS="$CONFIG_ARGS --features $FEATURES"
-    fi
+    append_cargo_arg "--features"
+    append_cargo_arg "$FEATURES"
   fi
 fi
 
-# Clean target directory when not in debug mode
-if [ "${DEBUG}" != "true" ]; then
-  CLEAN_TARGET='$(TARGET_DIR)'
+# Clean only the literal default rust/target directory; never delete a custom
+# `--target-dir` or a `make` variable override.
+CLEAN_TARGET=""
+if [ -z "$TARGET_DIR" ]; then
+  TARGET_DIR="rust/target"
+  if [ "${DEBUG}" != "true" ]; then
+    CLEAN_TARGET="rust/target"
+  fi
 fi
 
 sed \
-  -e "s/@TARGET@/${TARGET}/" \
-  -e "s/@PROFILE@/${PROFILE}/" \
-  -e "s/@CLEAN_TARGET@/${CLEAN_TARGET}/" \
-  -e "s/@CONFIGURE_ARGS@/${CONFIG_ARGS}/" \
+  -e "s|@TARGET@|$(sed_escape "$TARGET")|" \
+  -e "s|@PROFILE@|$(sed_escape "$PROFILE")|" \
+  -e "s|@TARGET_DIR@|$(sed_escape "$(quote_make_sh "$TARGET_DIR")")|" \
+  -e "s|@CLEAN_TARGET@|$(sed_escape "$CLEAN_TARGET")|" \
+  -e "s|@CONFIGURE_ARGS@|$(sed_escape "$CONFIG_ARGS")|" \
   src/Makevars.win.in > src/Makevars

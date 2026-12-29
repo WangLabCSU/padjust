@@ -1,9 +1,8 @@
 TARGET = @TARGET@
 PROFILE = @PROFILE@
 
-TARGET_DIR = rust/target
+TARGET_DIR = @TARGET_DIR@
 LIBDIR = $(TARGET_DIR)/$(TARGET)/$(subst dev,debug,$(PROFILE))
-STATLIB = $(LIBDIR)/lib_$(R_PACKAGE_NAME).a
 PKG_LIBS = -L$(LIBDIR) -l_$(R_PACKAGE_NAME) -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lsynchronization
 
 # Add flags if necessary
@@ -11,16 +10,16 @@ RUSTFLAGS =
 
 all: $(SHLIB) rust_clean
 
-.PHONY: $(STATLIB)
+.PHONY: rust_lib rust_clean clean
 
-$(SHLIB): $(STATLIB)
+$(SHLIB): rust_lib
 
 CARGOTMP = $(CURDIR)/.cargo
 VENDOR_DIR = vendor
 
 CARGO_BUILD_ARGS = --manifest-path rust/Cargo.toml --lib --target-dir $(TARGET_DIR) @CONFIGURE_ARGS@
 
-$(STATLIB):
+rust_lib:
 	# When the GNU toolchain is used (i.e. on CRAN), -lgcc_eh is specified for
 	# building proc-macro2, but Rtools doesn't contain libgcc_eh. This isn't used
 	# in actual, but we need this tweak to please the compiler.
@@ -28,21 +27,21 @@ $(STATLIB):
 
 	if [ -f rust/vendor.tar.xz ]; then \
 		tar xf rust/vendor.tar.xz && \
-		mkdir -p $(CARGOTMP) && \
-		cp rust/vendor-config.toml $(CARGOTMP)/config.toml; \
+		mkdir -p "$(CARGOTMP)" && \
+		cp rust/vendor-config.toml "$(CARGOTMP)/config.toml"; \
 	fi
 
 	# Build the project using Cargo with additional flags
-	export CARGO_HOME=$(CARGOTMP) && \
-		export LIBRARY_PATH="$(LIBRARY_PATH);$(LIBDIR)/libgcc_mock" && \
+	export CARGO_HOME="$(CARGOTMP)" && \
+		export LIBRARY_PATH="$${LIBRARY_PATH};"$(LIBDIR)/libgcc_mock && \
 		export RUSTFLAGS="$(RUSTFLAGS) --print=native-static-libs" && \
 		cargo build $(CARGO_BUILD_ARGS)
 
 	# Always clean up CARGOTMP
-	rm -Rf $(CARGOTMP);
+	rm -Rf "$(CARGOTMP)";
 
 rust_clean: $(SHLIB)
-	rm -Rf $(CARGOTMP) $(VENDOR_DIR) @CLEAN_TARGET@
+	rm -Rf "$(CARGOTMP)" $(VENDOR_DIR) @CLEAN_TARGET@
 
 clean:
-	rm -Rf $(SHLIB) $(STATLIB) $(OBJECTS) $(TARGET_DIR) $(VENDOR_DIR)
+	rm -Rf $(SHLIB) $(OBJECTS) $(VENDOR_DIR) rust/target
