@@ -8,7 +8,7 @@ description = "Multiple-testing p-value adjustment in Rust"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/Yunuuuu/padjust"
-exclude = ["/.github", "/.gitignore"]
+exclude = ["/.github", "/.gitignore", "/r"]
 keywords = ["statistics", "p-value", "multiple-testing", "fdr", "bonferroni"]
 categories = ["science", "mathematics", "algorithms", "no-std"]
 

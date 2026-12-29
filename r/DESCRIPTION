@@ -1,0 +1,26 @@
+Package: padjust
+Title: Correctly Rounded Multiple-Testing P-Value Adjustment
+Version: 0.0.1
+Authors@R: person(
+    given = "Yun",
+    family = "Peng",
+    email = "pengyun.me@outlook.com",
+    role = c("aut", "cre", "cph")
+  )
+Description: Fast, correctly rounded IEEE 754 multiple-testing p-value
+    adjustment powered by the Rust 'padjust' crate. Supports Bonferroni,
+    Sidak, Holm, Holm-Sidak, Hochberg, Hommel, Benjamini-Hochberg (BH),
+    Benjamini-Yekutieli (BY), Storey's q-value (bootstrap, smoother, fixed
+    lambda, and fixed pi0), and two-stage adaptive FDR procedures (TSBH,
+    TSBKY).
+License: MIT + file LICENSE
+URL: https://github.com/Yunuuuu/padjust
+BugReports: https://github.com/Yunuuuu/padjust/issues
+SystemRequirements: Cargo (Rust's package manager), rustc >= 1.85
+ByteCompile: true
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Suggests:
+    testthat (>= 3.0.0)
+Config/testthat/edition: 3
+Config/roxygen2/version: 8.1.0

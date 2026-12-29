@@ -1,0 +1,30 @@
+[package]
+name = "padjust_r"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Yun <pengyun.me@outlook.com>"]
+license = "MIT"
+publish = false
+
+[lib]
+name = "padjust"
+crate-type = ["staticlib"]
+
+[dependencies]
+extendr-api = { version = "0.8", default-features = false, features = ["result_list"] }
+padjust_core = { package = "padjust", version = "0.2", features = ["std"] }
+thiserror = { version = "2", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "debuginfo"
+
+[lints.rust]
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

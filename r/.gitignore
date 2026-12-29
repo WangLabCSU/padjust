@@ -1,0 +1,8 @@
+.Rproj.user
+.Rhistory
+.RData
+.httr-oauth
+.DS_Store
+.radian_history
+*.Rcheck/
+*.tar.gz
