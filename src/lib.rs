@@ -18,11 +18,11 @@
 //!
 //! # `no_std`
 //!
-//! `padjust` supports `#![no_std]` (requiring `alloc`) when default features
-//! are disabled (`default-features = false`). The default `std` feature
-//! enables runtime CPU feature detection for hardware FMA instructions
-//! (`x86`/`x86_64` FMA and `AArch64` NEON); without `std`, hardware FMA is
-//! used only when enabled at compile time via target features.
+//! `padjust` is `no_std` by default and requires `alloc`. It uses hardware
+//! fused multiply-add (FMA) when the compilation target enables `fma` on x86
+//! or x86-64, or `neon` on hard-float `AArch64`. With the optional `std`
+//! feature, `padjust` checks for FMA support at runtime on these platforms
+//! when the target does not already guarantee it.
 //!
 //! # Methods
 //!

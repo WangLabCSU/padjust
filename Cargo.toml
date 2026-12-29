@@ -12,7 +12,7 @@ keywords = ["statistics", "p-value", "multiple-testing", "fdr", "bonferroni"]
 categories = ["science", "mathematics", "algorithms", "no-std"]
 
 [features]
-default = ["std"]
+default = []
 std = []
 
 [dependencies]

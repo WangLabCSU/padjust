@@ -5,14 +5,15 @@ mod aarch64;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86;
 
-/// Evaluates `a * b + c` with a single IEEE 754 rounding using a hardware FMA
-/// instruction when available, or returns `None` so callers can take their
-/// fast non-FMA path without software-FMA overhead.
-///
-/// With the `std` feature enabled, detects `x86`/`x86_64` FMA and `AArch64`
-/// NEON at runtime. Without `std`, relies on compile-time `target_feature`
-/// flags.
-#[inline]
+/// Returns `a * b + c` rounded once with hardware FMA, or `None` for the
+/// caller's non-FMA fallback. A target with FMA always returns `Some`, so
+/// inlining lets the compiler discard the fallback. Only generic `std`
+/// builds need a runtime feature check.
+#[inline(always)]
+#[expect(
+    clippy::inline_always,
+    reason = "expose the constant Option discriminant to callers when the target fixes FMA support"
+)]
 #[allow(
     clippy::unnecessary_wraps,
     reason = "returns Some when hardware FMA is available and None otherwise"
@@ -26,7 +27,7 @@ pub(crate) fn fma(a: f64, b: f64, c: f64) -> Option<f64> {
         let has_fma = cfg!(target_feature = "fma");
 
         if has_fma {
-            // SAFETY: `has_fma` verified FMA support.
+            // SAFETY: the target enables FMA or runtime detection verified it.
             Some(unsafe { x86::fma(a, b, c) })
         } else {
             None
@@ -41,7 +42,7 @@ pub(crate) fn fma(a: f64, b: f64, c: f64) -> Option<f64> {
         let has_neon = cfg!(target_feature = "neon");
 
         if has_neon {
-            // SAFETY: `has_neon` verified AArch64 NEON/FP support.
+            // SAFETY: the target enables NEON or runtime detection verified it.
             Some(unsafe { aarch64::fma(a, b, c) })
         } else {
             None
@@ -64,6 +65,22 @@ mod tests {
     extern crate std;
 
     use super::fma;
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn x86_uses_fma_when_the_target_or_runtime_supports_it() {
+        let available = cfg!(target_feature = "fma")
+            || (cfg!(feature = "std") && std::is_x86_feature_detected!("fma"));
+        assert_eq!(fma(2.0, 3.0, 4.0), available.then_some(10.0));
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(target_abi = "softfloat")))]
+    #[test]
+    fn aarch64_uses_fma_when_the_target_or_runtime_supports_neon() {
+        let available = cfg!(target_feature = "neon")
+            || (cfg!(feature = "std") && std::arch::is_aarch64_feature_detected!("neon"));
+        assert_eq!(fma(2.0, 3.0, 4.0), available.then_some(10.0));
+    }
 
     #[test]
     fn fma_matches_std_mul_add_when_available() {

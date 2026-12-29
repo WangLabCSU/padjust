@@ -33,12 +33,13 @@ cargo bench --bench padjust -- --save-baseline before
 cargo bench --bench padjust -- --baseline before
 ```
 
-To benchmark without runtime FMA detection (`no_std`) or with compile-time
-target features:
+On x86-64 with FMA support, use the default `no_std` fallback as the baseline.
+Then compare runtime detection with `std` and compile-time FMA without `std`.
 
 ```sh
-cargo bench --bench padjust --no-default-features
-RUSTFLAGS="-C target-cpu=native" cargo bench --bench padjust
+RUSTFLAGS="-C target-feature=-fma" cargo bench --bench padjust -- --save-baseline fallback
+RUSTFLAGS="-C target-feature=-fma" cargo bench --bench padjust --features std -- --baseline fallback
+RUSTFLAGS="-C target-feature=+fma" cargo bench --bench padjust -- --baseline fallback
 ```
 
 ## What is measured
