@@ -79,7 +79,7 @@ jobs:
           uv venv .venv --python "$(which python3)"
           source .venv/bin/activate
           uv pip install padjust --no-index --no-deps --find-links dist --reinstall
-          uv pip install "numpy>=1.21" pytest
+          uv pip install --only-binary numpy "numpy>=1.21" pytest
           pytest --import-mode=importlib -v python/tests
       - name: pytest
         if: ${{ !startsWith(matrix.platform.target, 'x86') && matrix.platform.target != 'ppc64' }}
@@ -96,7 +96,7 @@ jobs:
             python3 -m venv .venv
             source .venv/bin/activate
             pip install padjust --no-index --no-deps --find-links dist --force-reinstall
-            pip install "numpy>=1.21" pytest
+            pip install --only-binary numpy "numpy>=1.21" pytest
             pytest --import-mode=importlib -v python/tests
 
   musllinux:
@@ -135,7 +135,7 @@ jobs:
             python3 -m virtualenv .venv
             source .venv/bin/activate
             pip install padjust --no-index --no-deps --find-links dist --force-reinstall
-            pip install "numpy>=1.21" pytest
+            pip install --only-binary numpy "numpy>=1.21" pytest
             pytest --import-mode=importlib -v python/tests
           '
       - name: pytest
@@ -152,7 +152,7 @@ jobs:
             python3 -m virtualenv .venv
             source .venv/bin/activate
             pip install padjust --no-index --no-deps --find-links dist --force-reinstall
-            pip install "numpy>=1.21" pytest
+            pip install --only-binary numpy "numpy>=1.21" pytest
             pytest --import-mode=importlib -v python/tests
 
   windows:
@@ -195,7 +195,7 @@ jobs:
           uv venv .venv --python "${pythonLocation}/python.exe"
           source .venv/Scripts/activate
           uv pip install padjust --no-index --no-deps --find-links dist --reinstall
-          uv pip install "numpy>=1.21" pytest
+          uv pip install --only-binary numpy "numpy>=1.21" pytest
           pytest --import-mode=importlib -v python/tests
 
   macos:
@@ -231,7 +231,7 @@ jobs:
           uv venv .venv --python "$(which python3)"
           source .venv/bin/activate
           uv pip install padjust --no-index --no-deps --find-links dist --reinstall
-          uv pip install "numpy>=1.21" pytest
+          uv pip install --only-binary numpy "numpy>=1.21" pytest
           pytest --import-mode=importlib -v python/tests
 
   sdist:
