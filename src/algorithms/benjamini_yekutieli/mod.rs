@@ -5,7 +5,6 @@ use crate::numeric::RoundTarget;
 use crate::pvalues::Sortable;
 
 use self::harmonic::Harmonic;
-use super::prune::prune_above;
 use super::scan::cummin_two_float_ratio;
 
 pub(crate) fn benjamini_yekutieli<T: Float>(mut input: Sortable<'_, T>) {
@@ -20,14 +19,9 @@ pub(crate) fn benjamini_yekutieli<T: Float>(mut input: Sortable<'_, T>) {
         // satisfies `(n * H_n / j) * p > 1` unconditionally and cannot pull the
         // reverse cumulative minimum below `1.0`.
         let threshold = ((m as f64) / harmonic.scale().hi()) * (1.0 + 8.0 * f64::EPSILON);
-        let Some(remaining) = prune_above(input, threshold, m, T::ONE) else {
-            return;
-        };
-        input = remaining;
+        input.prefill_above(threshold, m, T::ONE);
     }
-    if let Some(mut sorted) = input.sort() {
-        benjamini_yekutieli_impl::<T::Round>(sorted.as_mut_slice(), &harmonic);
-    }
+    input.with_sorted(|sorted| benjamini_yekutieli_impl::<T::Round>(sorted, &harmonic));
 }
 
 fn benjamini_yekutieli_impl<R: RoundTarget>(sorted: &mut [f64], harmonic: &Harmonic) {
@@ -115,12 +109,8 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "construct matching f32 test slice from f64 inputs"
-    )]
-    fn by_pruned_path_matches_full_sort_around_threshold() {
-        let base: alloc::vec::Vec<f64> = (0..800_usize)
+    fn by_pruned_f64_matches_full_sort_around_threshold() {
+        let mut values: alloc::vec::Vec<f64> = (0..800_usize)
             .map(|i| match i {
                 10 => 0.001,
                 20 => 0.135,
@@ -130,16 +120,15 @@ mod tests {
                 _ => 0.3 + (i as f64) * 1e-4,
             })
             .collect();
-        let mut values = base.clone();
-        let mut reference = base.clone();
+        let mut reference = values.clone();
         benjamini_yekutieli(
             Sortable::try_from_slice(&mut values, Some(1000)).expect("valid pruned by"),
         );
         let input = Sortable::try_from_slice(&mut reference, Some(1000)).expect("valid full by");
         let harmonic = Harmonic::new(input.n());
-        if let Some(mut sorted) = input.sort() {
-            benjamini_yekutieli_impl::<crate::numeric::RoundF64>(sorted.as_mut_slice(), &harmonic);
-        }
+        input.with_sorted(|sorted| {
+            benjamini_yekutieli_impl::<crate::numeric::RoundF64>(sorted, &harmonic);
+        });
         assert_eq!(
             values
                 .iter()
@@ -150,24 +139,40 @@ mod tests {
                 .map(|v| v.to_bits())
                 .collect::<alloc::vec::Vec<_>>()
         );
+    }
 
-        let mut values32: alloc::vec::Vec<f32> = base.iter().map(|&v| v as f32).collect();
-        let mut reference32 = values32.clone();
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "construct matching f32 test slice from f64 inputs"
+    )]
+    fn by_pruned_f32_matches_full_sort_around_threshold() {
+        let mut values: alloc::vec::Vec<f32> = (0..800_usize)
+            .map(|i| match i {
+                10 => 0.001_f64 as f32,
+                20 => 0.135_f64 as f32,
+                30 => 0.145_f64 as f32,
+                40 => f32::NAN,
+                i if i % 2 == 0 => (0.6 + (i as f64) * 1e-4) as f32,
+                _ => (0.3 + (i as f64) * 1e-4) as f32,
+            })
+            .collect();
+        let mut reference = values.clone();
         benjamini_yekutieli(
-            Sortable::try_from_slice(&mut values32, Some(1000)).expect("valid pruned f32 by"),
+            Sortable::try_from_slice(&mut values, Some(1000)).expect("valid pruned f32 by"),
         );
         let input =
-            Sortable::try_from_slice(&mut reference32, Some(1000)).expect("valid full f32 by");
+            Sortable::try_from_slice(&mut reference, Some(1000)).expect("valid full f32 by");
         let harmonic = Harmonic::new(input.n());
-        if let Some(mut sorted) = input.sort() {
-            benjamini_yekutieli_impl::<crate::numeric::RoundF32>(sorted.as_mut_slice(), &harmonic);
-        }
+        input.with_sorted(|sorted| {
+            benjamini_yekutieli_impl::<crate::numeric::RoundF32>(sorted, &harmonic);
+        });
         assert_eq!(
-            values32
+            values
                 .iter()
                 .map(|v| v.to_bits())
                 .collect::<alloc::vec::Vec<_>>(),
-            reference32
+            reference
                 .iter()
                 .map(|v| v.to_bits())
                 .collect::<alloc::vec::Vec<_>>()

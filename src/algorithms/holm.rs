@@ -5,7 +5,6 @@ use crate::numeric::scale::mul_usize_exact;
 use crate::numeric::subnormal::prefix_len as subnormal_prefix_len;
 use crate::pvalues::Sortable;
 
-use super::prune::prune_above;
 use super::scan::{clamp_one, max_non_nan};
 
 pub(crate) fn holm<T: Float>(mut input: Sortable<'_, T>) {
@@ -15,14 +14,9 @@ pub(crate) fn holm<T: Float>(mut input: Sortable<'_, T>) {
         // the first excluded rank `k + 1` has multiplier `n - k >= n / 2`, so
         // `(n - k) * p_(k+1) > 1` and every excluded value adjusts to `1.0`.
         let threshold = (2.0 / (n as f64)) * (1.0 + 4.0 * f64::EPSILON);
-        let Some(remaining) = prune_above(input, threshold, n / 2, T::ONE) else {
-            return;
-        };
-        input = remaining;
+        input.prefill_above(threshold, n / 2, T::ONE);
     }
-    if let Some(mut sorted) = input.sort() {
-        holm_sorted::<T::Round>(sorted.as_mut_slice(), n);
-    }
+    input.with_sorted(|sorted| holm_sorted::<T::Round>(sorted, n));
 }
 
 fn holm_sorted<R: RoundTarget>(sorted: &mut [f64], n: usize) {
@@ -92,12 +86,8 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "construct matching f32 test slice from f64 inputs"
-    )]
-    fn holm_pruned_path_matches_full_sort_around_threshold() {
-        let base: alloc::vec::Vec<f64> = (0..800_usize)
+    fn holm_pruned_f64_matches_full_sort_around_threshold() {
+        let mut values: alloc::vec::Vec<f64> = (0..800_usize)
             .map(|i| match i {
                 10 => 0.000_5,
                 20 => 2.0 / 800.0,
@@ -107,14 +97,11 @@ mod tests {
                 _ => 0.2 + (i as f64) * 1e-4,
             })
             .collect();
-        let mut values = base.clone();
-        let mut reference = base.clone();
+        let mut reference = values.clone();
         holm(Sortable::try_from_slice(&mut values, None).expect("valid pruned holm"));
         let input = Sortable::try_from_slice(&mut reference, None).expect("valid full holm");
         let n = input.n();
-        if let Some(mut sorted) = input.sort() {
-            holm_sorted::<crate::numeric::RoundF64>(sorted.as_mut_slice(), n);
-        }
+        input.with_sorted(|sorted| holm_sorted::<crate::numeric::RoundF64>(sorted, n));
         assert_eq!(
             values
                 .iter()
@@ -125,21 +112,35 @@ mod tests {
                 .map(|v| v.to_bits())
                 .collect::<alloc::vec::Vec<_>>()
         );
+    }
 
-        let mut values32: alloc::vec::Vec<f32> = base.iter().map(|&v| v as f32).collect();
-        let mut reference32 = values32.clone();
-        holm(Sortable::try_from_slice(&mut values32, None).expect("valid pruned f32 holm"));
-        let input = Sortable::try_from_slice(&mut reference32, None).expect("valid full f32 holm");
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "construct matching f32 test slice from f64 inputs"
+    )]
+    fn holm_pruned_f32_matches_full_sort_around_threshold() {
+        let mut values: alloc::vec::Vec<f32> = (0..800_usize)
+            .map(|i| match i {
+                10 => 0.000_5_f64 as f32,
+                20 => (2.0 / 800.0_f64) as f32,
+                30 => f64::from_bits((2.0 / 800.0_f64).to_bits() + 1) as f32,
+                40 => f32::NAN,
+                i if i % 2 == 0 => (0.5 + (i as f64) * 1e-4) as f32,
+                _ => (0.2 + (i as f64) * 1e-4) as f32,
+            })
+            .collect();
+        let mut reference = values.clone();
+        holm(Sortable::try_from_slice(&mut values, None).expect("valid pruned f32 holm"));
+        let input = Sortable::try_from_slice(&mut reference, None).expect("valid full f32 holm");
         let n = input.n();
-        if let Some(mut sorted) = input.sort() {
-            holm_sorted::<crate::numeric::RoundF32>(sorted.as_mut_slice(), n);
-        }
+        input.with_sorted(|sorted| holm_sorted::<crate::numeric::RoundF32>(sorted, n));
         assert_eq!(
-            values32
+            values
                 .iter()
                 .map(|v| v.to_bits())
                 .collect::<alloc::vec::Vec<_>>(),
-            reference32
+            reference
                 .iter()
                 .map(|v| v.to_bits())
                 .collect::<alloc::vec::Vec<_>>()

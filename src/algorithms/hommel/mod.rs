@@ -13,9 +13,7 @@ use super::scan::{clamp_one, max_non_nan, min_non_nan};
 
 pub(crate) fn hommel<T: Float>(input: Sortable<'_, T>) {
     let n = input.n();
-    if let Some(mut sorted) = input.sort() {
-        hommel_impl::<T::Round>(sorted.as_mut_slice(), n);
-    }
+    input.with_sorted(|sorted| hommel_impl::<T::Round>(sorted, n));
 }
 
 /// Hommel adjustment on ascending-sorted `sorted` in `[0.0, 1.0]` for `n`
@@ -26,16 +24,6 @@ pub(crate) fn hommel<T: Float>(input: Sortable<'_, T>) {
 /// lifts values by `2^768` so homogeneous hull predicates stay free of x86
 /// subnormal FP assists.
 fn hommel_impl<R: RoundTarget>(sorted: &mut [f64], n: usize) {
-    #[cold]
-    #[inline(never)]
-    fn dispatch_subnormal<const LARGE: bool, R: RoundTarget>(
-        sorted: &mut [f64],
-        n: usize,
-        p_max: f64,
-    ) {
-        hommel_exact_hull::<LARGE, true, R>(sorted, n, p_max);
-    }
-
     if n <= 1 || sorted.last().is_none_or(|&s| s == 0.0) {
         return;
     }
@@ -51,9 +39,18 @@ fn hommel_impl<R: RoundTarget>(sorted: &mut [f64], n: usize) {
     let subnormal = p_max < f64::MIN_POSITIVE;
     match (R::is_large_mul_usize(n), subnormal) {
         (false, false) => hommel_exact_hull::<false, false, R>(sorted, n, p_max),
-        (true, false) => hommel_exact_hull::<true, false, R>(sorted, n, p_max),
-        (false, true) => dispatch_subnormal::<false, R>(sorted, n, p_max),
-        (true, true) => dispatch_subnormal::<true, R>(sorted, n, p_max),
+        (true, false) => {
+            crate::cold_path();
+            hommel_exact_hull::<true, false, R>(sorted, n, p_max);
+        }
+        (false, true) => {
+            crate::cold_path();
+            hommel_exact_hull::<false, true, R>(sorted, n, p_max);
+        }
+        (true, true) => {
+            crate::cold_path();
+            hommel_exact_hull::<true, true, R>(sorted, n, p_max);
+        }
     }
 }
 
@@ -130,6 +127,7 @@ fn hommel_filter_cap<const SUBNORMAL: bool>(
     CapFilter::Check
 }
 
+#[inline(never)]
 fn hommel_exact_hull<const LARGE: bool, const SUBNORMAL: bool, R: RoundTarget>(
     sorted: &mut [f64],
     n: usize,
@@ -313,6 +311,7 @@ mod tests {
     fn rounded_scores_match_definition_on_collinear_points() {
         let step = 0.011 / 5.0;
         let p = [0.0025, 2.0 * step, 3.0 * step, 4.0 * step, 5.0 * step];
+        assert_eq!(run_hommel(&p, p.len()), [0.011; 5]);
         assert_fast_matches_definition(&p, p.len());
     }
 
@@ -333,27 +332,41 @@ mod tests {
     }
 
     #[test]
-    fn hommel_n_equals_two_delegates_to_hochberg() {
+    fn hommel_n_equals_two_matches_hochberg_for_pair() {
         let mut pair = [0.02_f64, 0.04];
         hommel(Sortable::try_from_slice(&mut pair, None).expect("valid"));
-        assert!((pair[0] - 0.04).abs() <= 1e-15);
-        assert!((pair[1] - 0.04).abs() <= 1e-15);
-
-        let mut single_padded = [0.02_f64];
-        hommel(Sortable::try_from_slice(&mut single_padded, Some(2)).expect("valid"));
-        assert!((single_padded[0] - 0.04).abs() <= 1e-15);
+        assert_eq!(pair.map(f64::to_bits), [0.04_f64, 0.04].map(f64::to_bits));
     }
 
     #[test]
-    fn hommel_handles_padded_inputs_past_hull() {
+    fn hommel_n_equals_two_matches_hochberg_for_padded_single() {
+        let mut single_padded = [0.02_f64];
+        hommel(Sortable::try_from_slice(&mut single_padded, Some(2)).expect("valid"));
+        assert_eq!(single_padded[0].to_bits(), 0.04_f64.to_bits());
+    }
+
+    #[test]
+    fn hommel_clamps_padded_inputs_past_hull_to_one() {
         let mut saturated = [0.6_f64, 0.9];
         hommel(Sortable::try_from_slice(&mut saturated, Some(5)).expect("valid"));
         assert_eq!(saturated.map(f64::to_bits), [1.0_f64.to_bits(); 2]);
+    }
 
+    #[test]
+    fn hommel_scales_padded_input_below_hull_and_clamps_above() {
         let mut mixed = [0.2_f64, 0.8];
         hommel(Sortable::try_from_slice(&mut mixed, Some(4)).expect("valid"));
-        assert!((mixed[0] - 0.8).abs() <= 1e-15);
-        assert_eq!(mixed[1].to_bits(), 1.0_f64.to_bits());
+        assert_eq!(mixed.map(f64::to_bits), [0.8_f64, 1.0].map(f64::to_bits));
+    }
+
+    #[test]
+    fn hommel_handles_subnormal_only_input() {
+        let mut p = [f64::from_bits(1), f64::from_bits(2), f64::from_bits(4)];
+        hommel(Sortable::try_from_slice(&mut p, None).expect("valid"));
+        assert_eq!(
+            p.map(f64::to_bits),
+            [f64::from_bits(3), f64::from_bits(4), f64::from_bits(4)].map(f64::to_bits)
+        );
     }
 
     #[test]

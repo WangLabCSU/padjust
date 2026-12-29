@@ -16,38 +16,24 @@ use super::scan::{clamp_one, max_non_nan, min_non_nan};
 
 pub(crate) fn two_stage_bh<T: Float>(input: Sortable<'_, T>) {
     let n = input.n();
-    if let Some(mut sorted) = input.sort() {
-        two_stage_impl::<false, T::Round>(sorted.as_mut_slice(), n);
-    }
+    input.with_sorted(|sorted| two_stage_impl::<false, T::Round>(sorted, n));
 }
 
 pub(crate) fn two_stage_bky<T: Float>(input: Sortable<'_, T>) {
     let n = input.n();
-    if let Some(mut sorted) = input.sort() {
-        two_stage_impl::<true, T::Round>(sorted.as_mut_slice(), n);
-    }
+    input.with_sorted(|sorted| two_stage_impl::<true, T::Round>(sorted, n));
 }
 
 fn two_stage_impl<const BKY: bool, R: RoundTarget>(sorted: &mut [f64], n: usize) {
-    #[cold]
-    #[inline(never)]
-    fn large_cold<const BKY: bool, R: RoundTarget>(sorted: &mut [f64], n: usize) {
-        two_stage_scale::<BKY, true, false, R>(sorted, n);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn subnormal_cold<const BKY: bool, R: RoundTarget>(sorted: &mut [f64], n: usize) {
-        two_stage_scale::<BKY, false, true, R>(sorted, n);
-    }
-
     if sorted.last().is_none_or(|&s| s == 0.0) {
         return;
     }
     if is_large_usize(n) {
-        large_cold::<BKY, R>(sorted, n);
+        crate::cold_path();
+        two_stage_scale::<BKY, true, false, R>(sorted, n);
     } else if n == sorted.len() && sorted[sorted.len() - 1] < f64::MIN_POSITIVE {
-        subnormal_cold::<BKY, R>(sorted, n);
+        crate::cold_path();
+        two_stage_scale::<BKY, false, true, R>(sorted, n);
     } else {
         two_stage_scale::<BKY, false, false, R>(sorted, n);
     }
@@ -366,19 +352,26 @@ mod tests {
     }
 
     #[test]
-    fn two_stage_treats_missing_comparisons_as_ones() {
+    fn two_stage_bh_treats_missing_comparisons_as_ones() {
+        // With `n = 4`, the missing 4th p-value is `1.0`; at `alpha = 0.5`,
+        // stage 1 rejects 2 values (`m0 = 2`), so rank 4 rejects (`1.0 * 2 / 4 = 0.5`)
+        // and pulls rank 3 down to `0.5`.
         let mut bh = [0.015_625_f64, 0.062_5, 1.0];
-        let mut bh_padded = [0.015_625_f64, 0.062_5, 1.0, 1.0];
-        let mut bky = bh;
-        let mut bky_padded = bh_padded;
-
         two_stage_bh(Sortable::try_from_slice(&mut bh, Some(4)).expect("valid"));
-        two_stage_bh(Sortable::try_from_slice(&mut bh_padded, None).expect("valid"));
-        assert_eq!(bh.map(f64::to_bits), bh_padded.map(f64::to_bits)[..3]);
+        assert_eq!(
+            bh.map(f64::to_bits),
+            [0.062_5_f64, 0.093_75, 0.5].map(f64::to_bits)
+        );
+    }
 
+    #[test]
+    fn two_stage_bky_treats_missing_comparisons_as_ones() {
+        let mut bky = [0.015_625_f64, 0.062_5, 1.0];
         two_stage_bky(Sortable::try_from_slice(&mut bky, Some(4)).expect("valid"));
-        two_stage_bky(Sortable::try_from_slice(&mut bky_padded, None).expect("valid"));
-        assert_eq!(bky.map(f64::to_bits), bky_padded.map(f64::to_bits)[..3]);
+        assert_eq!(
+            bky.map(f64::to_bits),
+            [1.0_f64 / 15.0, 3.0 / 29.0, 1.0].map(f64::to_bits)
+        );
     }
 
     #[test]
@@ -390,13 +383,16 @@ mod tests {
     }
 
     #[test]
-    fn two_stage_preserves_f64_precision_for_tied_values() {
+    fn two_stage_bh_preserves_f64_precision_for_tied_values() {
         let mut bh = [0.003_f64; 3];
-        let mut bky = [0.04_f64; 3];
         two_stage_bh(Sortable::try_from_slice(&mut bh, Some(6)).expect("valid"));
-        two_stage_bky(Sortable::try_from_slice(&mut bky, Some(7)).expect("valid"));
-
         assert_eq!(bh.map(f64::to_bits), [0.006_f64.to_bits(); 3]);
+    }
+
+    #[test]
+    fn two_stage_bky_preserves_f64_precision_for_tied_values() {
+        let mut bky = [0.04_f64; 3];
+        two_stage_bky(Sortable::try_from_slice(&mut bky, Some(7)).expect("valid"));
         assert_eq!(
             bky.map(f64::to_bits),
             [0.102_941_176_470_588_24_f64.to_bits(); 3]
@@ -404,14 +400,27 @@ mod tests {
     }
 
     #[test]
-    fn two_stage_f32_rounds_only_after_final_scaling() {
+    fn two_stage_bh_f32_rounds_only_after_final_scaling() {
         let mut bh = [0.001_f32, 0.012];
-        let mut bky = bh;
         two_stage_bh(Sortable::try_from_slice(&mut bh, Some(6)).expect("valid"));
-        two_stage_bky(Sortable::try_from_slice(&mut bky, Some(6)).expect("valid"));
-
         assert_eq!(bh[1].to_bits(), 0.030_000_001_f32.to_bits());
+    }
+
+    #[test]
+    fn two_stage_bky_f32_rounds_only_after_final_scaling() {
+        let mut bky = [0.001_f32, 0.012];
+        two_stage_bky(Sortable::try_from_slice(&mut bky, Some(6)).expect("valid"));
         assert_eq!(bky[1].to_bits(), 0.030_927_835_f32.to_bits());
+    }
+
+    #[test]
+    fn two_stage_bh_handles_subnormal_only_input() {
+        let mut p = [f64::from_bits(1), f64::from_bits(2)];
+        two_stage_bh(Sortable::try_from_slice(&mut p, None).expect("valid"));
+        assert_eq!(
+            p.map(f64::to_bits),
+            [f64::from_bits(2), f64::from_bits(2)].map(f64::to_bits)
+        );
     }
 
     #[test]

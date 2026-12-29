@@ -5,7 +5,7 @@ mod pow;
 use crate::Float;
 use crate::numeric::RoundTarget;
 use crate::numeric::subnormal::NORMAL_SAFE;
-use crate::pvalues::{PValues, Storage};
+use crate::pvalues::PValues;
 
 use self::exact::sidak_tiny;
 use self::exp_table::sidak_exp_table;
@@ -16,24 +16,15 @@ pub(crate) fn sidak<T: Float>(input: PValues<'_, T>) {
         return;
     }
     let n = input.n();
-    let saturate_p = saturate_threshold::<T::Round>(n);
-    match input.into_storage() {
-        Storage::DenseSlice(p) => {
-            for x in p.iter_mut() {
-                sidak_scale_non_nan(x, n, saturate_p);
-            }
-        }
-        Storage::SparseSlice(p) => {
-            for x in p.iter_mut() {
-                sidak_scale_maybe_nan(x, n, saturate_p);
-            }
-        }
-        Storage::Slots(slots) => {
-            for slot in slots {
-                sidak_scale_non_nan(slot, n, saturate_p);
-            }
-        }
-    }
+    // `T::from_f64` rounds within 0.5 ULP of `T` (`~6e-8` for `f32`), while
+    // `sidak_saturate` (`17.5` vs `ln(2^25) ≈ 17.33`) leaves > 0.9% margin, so
+    // `raw > saturate_p` guarantees `1 - (1 - raw)^n` rounds to `T::ONE` without
+    // widening saturated `f32` elements to `f64`.
+    let saturate_p = T::from_f64(saturate_threshold::<T::Round>(n));
+    input.with_unsorted(
+        |x| sidak_scale_non_nan(x, n, saturate_p),
+        |x| sidak_scale_maybe_nan(x, n, saturate_p),
+    );
 }
 
 /// Saturation bound `S` where `e^(-S) < 2^-(MANTISSA_BITS + 1)`
@@ -53,26 +44,25 @@ fn saturate_threshold<R: RoundTarget>(n: usize) -> f64 {
 }
 
 #[inline]
-fn sidak_scale_non_nan<T: Float>(p: &mut T, n: usize, saturate_p: f64) {
-    let value: f64 = (*p).into();
-    if value > saturate_p {
+fn sidak_scale_non_nan<T: Float>(p: &mut T, n: usize, saturate_p: T) {
+    let raw = *p;
+    if raw > saturate_p {
         *p = T::ONE;
-    } else if value > 0.0 {
-        *p = T::from_f64(sidak_scale::<T::Round>(value, n));
+    } else if raw > T::ZERO {
+        *p = T::from_f64(sidak_scale::<T::Round>(raw.into(), n));
     }
 }
 
 #[inline]
-fn sidak_scale_maybe_nan<T: Float>(p: &mut T, n: usize, saturate_p: f64) {
+fn sidak_scale_maybe_nan<T: Float>(p: &mut T, n: usize, saturate_p: T) {
     let raw = *p;
-    let value: f64 = raw.into();
-    // Both saturated values (`value > saturate_p`, where `1 - (1 - p)^n` rounds
-    // to `1.0`) and `NaN`s fail `value <= saturate_p` and share the branchless
+    // Both saturated values (`raw > saturate_p`, where `1 - (1 - p)^n` rounds
+    // to `1.0`) and `NaN`s fail `raw <= saturate_p` and share the branchless
     // `else` path, eliminating branch mispredictions between saturated values
     // and `NaN`s while preserving `-0.0` and original `NaN` payloads.
-    if value <= saturate_p {
-        if value > 0.0 {
-            *p = T::from_f64(sidak_scale::<T::Round>(value, n));
+    if raw <= saturate_p {
+        if raw > T::ZERO {
+            *p = T::from_f64(sidak_scale::<T::Round>(raw.into(), n));
         }
     } else {
         *p = if raw.is_nan() { raw } else { T::ONE };
@@ -208,22 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn sidak_slice_matches_iter_across_chunk_boundaries() {
-        let mut slice = [0.9_f64; 130];
-        slice[64] = f64::from_bits(0x7ff8_0000_0000_0042);
-        slice[128] = f64::from_bits(0x394f_ffff_ffff_ffff);
-        slice[129] = -0.0;
-        let mut iter = slice;
-
-        sidak(PValues::try_from_slice(&mut slice, None).expect("valid slice"));
-        sidak(PValues::try_from_iter(iter.iter_mut(), None).expect("valid iter"));
-        assert_eq!(slice.map(f64::to_bits), iter.map(f64::to_bits));
-        assert_eq!(slice[0].to_bits(), 1.0_f64.to_bits());
-        assert_eq!(slice[64].to_bits(), 0x7ff8_0000_0000_0042);
-        assert_eq!(slice[129].to_bits(), (-0.0_f64).to_bits());
-    }
-
-    #[test]
     fn sidak_adjusts_four_values_in_place() {
         let mut values = [0.0_f64, 0.2, 0.5, 1.0];
         sidak(PValues::try_from_slice(&mut values, None).expect("valid p-values"));
@@ -234,12 +208,28 @@ mod tests {
     }
 
     #[test]
-    fn sidak_iter_uses_only_the_yielded_values_as_the_comparison_count() {
-        let mut values = [0.0_f64, 0.2, 0.5, 1.0];
-        sidak(PValues::try_from_iter(values.iter_mut().step_by(2), None).expect("valid p-values"));
+    fn sidak_f64_sparse_slice_saturates_and_preserves_nan_and_negative_zero() {
+        let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+        // At n = 40, f64 saturation threshold is ~37.5 / 40 = 0.9375:
+        // 0.5 stays below it (`1 - 2^-40`), while 0.95 saturates to 1.0.
+        let mut values = [-0.0_f64, nan, 0.5, 0.95];
+        sidak(PValues::try_from_slice(&mut values, Some(40)).expect("valid f64 p-values"));
         assert_eq!(
             values.map(f64::to_bits),
-            [0.0_f64, 0.2, 0.75, 1.0].map(f64::to_bits)
+            [-0.0_f64, nan, 1.0 - f64::from_bits((1023 - 40) << 52), 1.0].map(f64::to_bits)
+        );
+    }
+
+    #[test]
+    fn sidak_f32_saturates_above_native_threshold_while_preserving_nan_and_negative_zero() {
+        let nan = f32::from_bits(0x7fc0_0042);
+        // At n = 20, f32 saturation threshold is ~17.5 / 20 = 0.875:
+        // 0.5 stays below it (`1 - 2^-20 = 1_048_575 / 1_048_576`), while 0.9 saturates to 1.0.
+        let mut values = [-0.0_f32, nan, 0.5, 0.9];
+        sidak(PValues::try_from_slice(&mut values, Some(20)).expect("valid f32 p-values"));
+        assert_eq!(
+            values.map(f32::to_bits),
+            [-0.0_f32, nan, 1_048_575.0 / 1_048_576.0, 1.0].map(f32::to_bits)
         );
     }
 

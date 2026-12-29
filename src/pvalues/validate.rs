@@ -56,16 +56,19 @@ fn validate_slice_from<T: Float>(p: &[T], base_index: usize) -> Result<usize, Er
 
 #[cold]
 #[inline(never)]
+fn invalid_pvalue(index: usize, value: f64) -> Error {
+    Error::InvalidPValue { index, value }
+}
+
+#[cold]
+#[inline(never)]
 fn validate_slice_slow<T: Float>(p: &[T], base_index: usize) -> Result<usize, Error> {
     #[cold]
     #[inline(never)]
-    fn first_invalid_p_value<T: Float>(p: &[T], base_index: usize) -> Error {
+    fn locate_invalid_pvalue<T: Float>(p: &[T], base_index: usize) -> Error {
         for (offset, &value) in p.iter().enumerate() {
             if value < T::ZERO || value > T::ONE {
-                return Error::InvalidPValue {
-                    index: base_index + offset,
-                    value: value.into(),
-                };
+                return invalid_pvalue(base_index + offset, value.into());
             }
         }
         unreachable!("called only when slice contains an out-of-range p-value")
@@ -82,7 +85,7 @@ fn validate_slice_slow<T: Float>(p: &[T], base_index: usize) -> Result<usize, Er
         ge && le
     });
     if has_invalid {
-        return Err(first_invalid_p_value(p, base_index));
+        return Err(locate_invalid_pvalue(p, base_index));
     }
     Ok(n_non_nan)
 }
@@ -160,10 +163,7 @@ pub(super) fn validate_iter<T: Float, I: Iterator<Item = T>>(iter: I) -> Result<
         // Ordered comparisons return `false` for `NaN`, so `ge ^ le` flags only
         // out-of-range values while `ge && le` counts valid non-`NaN`s branchlessly.
         if ge ^ le {
-            return Err(Error::InvalidPValue {
-                index,
-                value: value.into(),
-            });
+            return Err(invalid_pvalue(index, value.into()));
         }
         n_non_nan += usize::from(ge && le);
     }
@@ -197,10 +197,7 @@ where
         let ge = value >= T::ZERO;
         let le = value <= T::ONE;
         if ge ^ le {
-            return Err(Error::InvalidPValue {
-                index,
-                value: value.into(),
-            });
+            return Err(invalid_pvalue(index, value.into()));
         }
         // Write unconditionally and advance `len` only for non-`NaN` values so
         // random `NaN`s cause zero branch mispredictions; any `NaN` slot written
@@ -210,6 +207,8 @@ where
         // glue, so overwriting or leaving an uncounted slot beyond `len`
         // cannot leak resources.
         unsafe { ptr.add(len).write(slot) };
+        // Keep `ge && le` instead of `ge`: LLVM lowers it to XMM `andpd + sub`
+        // rather than an extra `ucomisd + sbb` flag dependency.
         len += usize::from(ge && le);
         index += 1;
     }
@@ -222,10 +221,7 @@ where
         let ge = value >= T::ZERO;
         let le = value <= T::ONE;
         if ge ^ le {
-            return Err(Error::InvalidPValue {
-                index,
-                value: value.into(),
-            });
+            return Err(invalid_pvalue(index, value.into()));
         }
         if ge && le {
             slots.push(slot);
@@ -270,11 +266,19 @@ mod tests {
     }
 
     #[test]
-    fn resolve_n_defaults_to_non_nan_count_and_rejects_smaller_n() {
+    fn resolve_n_defaults_to_finite_count() {
         assert_eq!(resolve_n(None, 4), Ok(4));
+    }
+
+    #[test]
+    fn resolve_n_accepts_explicit_count_at_least_finite_count() {
         assert_eq!(resolve_n(Some(4), 4), Ok(4));
         assert_eq!(resolve_n(Some(10), 4), Ok(10));
         assert_eq!(resolve_n(Some(0), 0), Ok(0));
+    }
+
+    #[test]
+    fn resolve_n_rejects_count_smaller_than_finite_count() {
         assert_eq!(
             resolve_n(Some(2), 3),
             Err(Error::InvalidCount { n: 2, min_n: 3 })
@@ -282,25 +286,96 @@ mod tests {
     }
 
     #[test]
-    fn check_slice_with_order_reports_exact_index_and_nan_count_in_unsorted_tail() {
+    fn check_slice_with_order_reports_exact_invalid_index_in_unsorted_tail() {
         let mut vals = vec![0.5_f64; SCAN_BLOCK_LEN + 500];
         vals[1] = 0.2;
-        vals[2] = 0.8; // unsorted inside block 0 -> triggers tail `validate_slice_from`
+        vals[2] = 0.8;
         let bad_idx = SCAN_BLOCK_LEN + 123;
         vals[bad_idx] = 1.25;
         assert_eq!(
-            check_slice_with_order(&vals).map(|(m, _)| m),
+            check_slice_with_order(&vals),
             Err(Error::InvalidPValue {
                 index: bad_idx,
                 value: 1.25,
             })
         );
+    }
 
-        vals[bad_idx] = f64::NAN;
+    #[test]
+    fn check_slice_with_order_counts_nans_in_unsorted_tail() {
+        let mut vals = vec![0.5_f64; SCAN_BLOCK_LEN + 500];
+        vals[1] = 0.2;
+        vals[2] = 0.8;
+        vals[SCAN_BLOCK_LEN + 123] = f64::NAN;
         vals[SCAN_BLOCK_LEN + 400] = f64::NAN;
         assert_eq!(
             check_slice_with_order(&vals),
             Ok((vals.len() - 2, Order::Unsorted))
+        );
+    }
+
+    #[test]
+    fn slots_order_identifies_ascending_slots() {
+        let mut values = [-0.0_f64, 0.0, 0.25, 0.25, 1.0];
+        let slots: Vec<&mut f64> = values.iter_mut().collect();
+        assert_eq!(slots_order(&slots), Order::Ascending);
+    }
+
+    #[test]
+    fn slots_order_identifies_descending_slots() {
+        let mut values = [1.0_f64, 0.5, 0.5, 0.0];
+        let slots: Vec<&mut f64> = values.iter_mut().collect();
+        assert_eq!(slots_order(&slots), Order::Descending);
+    }
+
+    #[test]
+    fn slots_order_identifies_unsorted_slots() {
+        let mut values = [0.2_f64, 0.5, 0.1];
+        let slots: Vec<&mut f64> = values.iter_mut().collect();
+        assert_eq!(slots_order(&slots), Order::Unsorted);
+    }
+
+    #[test]
+    fn validate_iter_counts_finite_values_and_skips_nans() {
+        let values = [-0.0_f64, f64::NAN, 0.25, 1.0, f64::NAN];
+        assert_eq!(validate_iter(values.into_iter()), Ok(3));
+    }
+
+    #[test]
+    fn validate_iter_rejects_out_of_range_value_with_index() {
+        let values = [0.1_f64, f64::NAN, -0.25, 0.5];
+        assert_eq!(
+            validate_iter(values.into_iter()),
+            Err(Error::InvalidPValue {
+                index: 2,
+                value: -0.25,
+            })
+        );
+    }
+
+    #[test]
+    fn collect_iter_rejects_out_of_range_value_in_preallocated_fast_path() {
+        let mut values = [0.1_f64, f64::NAN, f64::INFINITY, 0.5];
+        assert_eq!(
+            collect_iter(values.iter_mut()),
+            Err(Error::InvalidPValue {
+                index: 2,
+                value: f64::INFINITY,
+            })
+        );
+    }
+
+    #[test]
+    fn collect_iter_rejects_out_of_range_value_in_grow_on_demand_path() {
+        let mut items = [(true, 0.1_f64), (true, f64::NAN), (true, -0.5)];
+        let filtered = items.iter_mut().filter(|(keep, _)| *keep).map(|(_, p)| p);
+        assert_eq!(filtered.size_hint().0, 0);
+        assert_eq!(
+            collect_iter(filtered),
+            Err(Error::InvalidPValue {
+                index: 2,
+                value: -0.5,
+            })
         );
     }
 

@@ -4,11 +4,11 @@ use alloc::vec::Vec;
 
 use crate::numeric::{RoundF32, RoundF64, RoundTarget};
 
-use super::Float;
-use super::sorted::Sorted;
 use super::validate::Order;
 
-use self::sort::{sort_f32_slice, sort_f32_slots, sort_f64_slice, sort_f64_slots};
+use self::sort::{
+    with_sorted_f32_slice, with_sorted_f32_slots, with_sorted_f64_slice, with_sorted_f64_slots,
+};
 
 #[allow(unreachable_pub)] // Required to be `pub` by `Float: Sealed`; Rust 1.85–1.86 warns `unreachable_pub`.
 pub trait Sealed: Copy + PartialOrd + Into<f64> {
@@ -24,15 +24,13 @@ pub trait Sealed: Copy + PartialOrd + Into<f64> {
     /// `Self`'s SIMD lane width (`u32` chunks for `f32`, `usize` for `f64`).
     fn count_slice(slice: &[Self], pred: impl FnMut(Self) -> bool) -> usize;
 
-    /// Builds a [`Sorted`] view from a non-empty mutable slice with known [`Order`].
-    fn sort_slice(p: &mut [Self], m: usize, order: Order) -> Option<Sorted<'_, Self>>
-    where
-        Self: Float;
+    /// Runs `f` on an ascending `f64` view of a non-empty mutable slice with
+    /// known [`Order`] and writes modified values back into `p`.
+    fn with_sorted_slice(p: &mut [Self], m: usize, order: Order, f: impl FnOnce(&mut [f64]));
 
-    /// Builds a [`Sorted`] view from non-empty non-`NaN` slots with known [`Order`].
-    fn sort_slots(slots: Vec<&mut Self>, order: Order) -> Option<Sorted<'_, Self>>
-    where
-        Self: Float;
+    /// Runs `f` on an ascending `f64` view of non-empty non-`NaN` slots with
+    /// known [`Order`] and writes modified values back into `slots`.
+    fn with_sorted_slots(slots: Vec<&mut Self>, order: Order, f: impl FnOnce(&mut [f64]));
 }
 
 impl Sealed for f32 {
@@ -69,13 +67,13 @@ impl Sealed for f32 {
     }
 
     #[inline]
-    fn sort_slice(p: &mut [Self], m: usize, order: Order) -> Option<Sorted<'_, Self>> {
-        sort_f32_slice(p, m, order)
+    fn with_sorted_slice(p: &mut [Self], m: usize, order: Order, f: impl FnOnce(&mut [f64])) {
+        with_sorted_f32_slice(p, m, order, f);
     }
 
     #[inline]
-    fn sort_slots(slots: Vec<&mut Self>, order: Order) -> Option<Sorted<'_, Self>> {
-        sort_f32_slots(slots, order)
+    fn with_sorted_slots(slots: Vec<&mut Self>, order: Order, f: impl FnOnce(&mut [f64])) {
+        with_sorted_f32_slots(slots, order, f);
     }
 }
 
@@ -105,13 +103,13 @@ impl Sealed for f64 {
     }
 
     #[inline]
-    fn sort_slice(p: &mut [Self], m: usize, order: Order) -> Option<Sorted<'_, Self>> {
-        sort_f64_slice(p, m, order)
+    fn with_sorted_slice(p: &mut [Self], m: usize, order: Order, f: impl FnOnce(&mut [f64])) {
+        with_sorted_f64_slice(p, m, order, f);
     }
 
     #[inline]
-    fn sort_slots(slots: Vec<&mut Self>, order: Order) -> Option<Sorted<'_, Self>> {
-        sort_f64_slots(slots, order)
+    fn with_sorted_slots(slots: Vec<&mut Self>, order: Order, f: impl FnOnce(&mut [f64])) {
+        with_sorted_f64_slots(slots, order, f);
     }
 }
 

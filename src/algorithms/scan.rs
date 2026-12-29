@@ -41,6 +41,7 @@ pub(super) fn cummin_ratio<R: RoundTarget>(sorted: &mut [f64], n: usize) {
         return;
     }
     if is_large_usize(n) {
+        crate::cold_path();
         cummin_ratio_impl::<true, R>(sorted, n);
     } else {
         cummin_ratio_impl::<false, R>(sorted, n);
@@ -116,23 +117,12 @@ pub(super) fn cummin_two_float_ratio<R: RoundTarget, F: FnMut(f64, usize) -> f64
     margin_factor: f64,
     mut exact: F,
 ) {
-    #[cold]
-    #[inline(never)]
-    fn large_cold<R: RoundTarget, F: FnMut(f64, usize) -> f64>(
-        sorted: &mut [f64],
-        cap: f64,
-        scale: TwoFloat,
-        margin_factor: f64,
-        exact: &mut F,
-    ) {
-        cummin_two_float_impl::<true, R, F>(sorted, cap, scale, margin_factor, exact);
-    }
-
     if sorted.last().is_none_or(|&s| s == 0.0) {
         return;
     }
     if is_large_usize(sorted.len()) {
-        large_cold::<R, F>(sorted, cap, scale, margin_factor, &mut exact);
+        crate::cold_path();
+        cummin_two_float_impl::<true, R, F>(sorted, cap, scale, margin_factor, &mut exact);
     } else {
         cummin_two_float_impl::<false, R, F>(sorted, cap, scale, margin_factor, &mut exact);
     }
@@ -225,6 +215,44 @@ fn cummin_two_float_subnormal<const LARGE: bool, R: RoundTarget, F: FnMut(f64, u
 mod tests {
     use super::*;
     use crate::numeric::RoundF64;
+
+    #[test]
+    fn cummin_ratio_applies_reverse_cumulative_minimum() {
+        let mut sorted = [0.01_f64, 0.04, 0.05, 0.2];
+        cummin_ratio::<RoundF64>(&mut sorted, 4);
+        assert_eq!(
+            sorted.map(f64::to_bits),
+            [0.04_f64, 2.0 / 30.0, 2.0 / 30.0, 0.2].map(f64::to_bits)
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn cummin_ratio_preserves_low_bits_for_large_n() {
+        // `n = 2^53 + 3` rounds up to `2^53 + 4` in `f64`. With `p = 3 * 2^-55`,
+        // exact `p * n = 0.75 + 9 * 2^-55` rounds to `0.75 + 2 ULP`, whereas
+        // rounding `n` to `f64` first would give `0.75 + 3 ULP`.
+        let n = (1_usize << f64::MANTISSA_DIGITS) + 3;
+        let mut sorted = [0.75 * (f64::EPSILON / 2.0)];
+        cummin_ratio::<RoundF64>(&mut sorted, n);
+        assert_eq!(sorted[0].to_bits(), 0.75_f64.to_bits() + 2);
+    }
+
+    #[test]
+    fn cummin_two_float_ratio_caps_and_applies_reverse_cumulative_minimum() {
+        let mut sorted = [0.01_f64, 0.04, 0.5];
+        cummin_two_float_ratio::<RoundF64, _>(
+            &mut sorted,
+            0.5,
+            TwoFloat::from(2.0),
+            64.0,
+            |p, _| p,
+        );
+        assert_eq!(
+            sorted.map(f64::to_bits),
+            [0.02_f64, 0.04, 1.0 / 3.0].map(f64::to_bits)
+        );
+    }
 
     #[test]
     fn cummin_ratio_preserves_mixed_signed_zero_bits() {

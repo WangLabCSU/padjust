@@ -4,7 +4,7 @@ use super::big_uint::BigUint;
 use super::rounding::{TieBreak, bit_len_u64, bit_len_u128, decompose_pos, encode_raw_floor};
 
 /// Rounds `sig * 2^exp` (`sig > 0`) to `f64` with the specified tie-breaking rule.
-pub(crate) fn round_u128_pow2(sig: u128, exp: i32, tie: TieBreak) -> f64 {
+fn round_u128_pow2(sig: u128, exp: i32, tie: TieBreak) -> f64 {
     debug_assert!(sig > 0, "significand must be positive");
     let bits = bit_len_u128(sig);
     let e = exp + bits - 1;

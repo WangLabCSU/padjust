@@ -296,6 +296,12 @@ pub use crate::error::Error;
 pub use crate::pvalues::Float;
 use crate::pvalues::{PValues, Sortable};
 
+/// Hints to the compiler that the enclosing branch is unlikely to be taken
+/// (`core::hint::cold_path` is unstable on MSRV 1.85).
+#[cold]
+#[inline]
+fn cold_path() {}
+
 /// Multiple-testing p-value adjustment method.
 ///
 /// Associated constants [`Method::BH`], [`Method::BY`], and [`Method::FDR`]

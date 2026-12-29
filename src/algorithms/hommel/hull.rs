@@ -74,12 +74,6 @@ fn convex_ge(y_new: f64, y_a: f64, y_b: f64, dx_a: usize, dx_b: usize) -> bool {
     if rhs > lhs * (1.0 + tol) {
         return false;
     }
-    convex_ge_exact(y_new, y_a, y_b, dx_a, dx_b)
-}
-
-#[cold]
-#[inline(never)]
-fn convex_ge_exact(y_new: f64, y_a: f64, y_b: f64, dx_a: usize, dx_b: usize) -> bool {
     hommel_convex_ge(y_new, y_a, y_b, dx_a, dx_b)
 }
 
@@ -113,6 +107,8 @@ fn tangent_ge_exact(y_back: f64, dx_prev: usize, y_prev: f64, dx_back: usize) ->
 ///
 /// Rearranged to non-negative terms:
 /// `y_a * (dx_a + dx_b) >= y_new * dx_b + y_b * dx_a`.
+#[cold]
+#[inline(never)]
 fn hommel_convex_ge(y_new: f64, y_a: f64, y_b: f64, dx_a: usize, dx_b: usize) -> bool {
     let dx_sum = dx_a + dx_b;
     if y_a == 0.0 {
@@ -232,7 +228,17 @@ fn cmp_u256(a: [u64; 4], b: [u64; 4]) -> Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::hommel_hull_caps;
+    use super::{hommel_convex_ge, hommel_hull_caps};
+
+    #[test]
+    fn hommel_convex_ge_accepts_collinear_points() {
+        assert!(hommel_convex_ge(0.1, 0.2, 0.3, 1, 1));
+    }
+
+    #[test]
+    fn hommel_convex_ge_rejects_strictly_concave_point() {
+        assert!(!hommel_convex_ge(0.1, 0.2, 0.5, 1, 1));
+    }
 
     #[test]
     fn hommel_hull_caps_selects_the_minimum_ratio_in_each_suffix() {

@@ -5,7 +5,6 @@ mod hochberg;
 mod holm;
 mod holm_sidak;
 mod hommel;
-mod prune;
 mod qvalue;
 mod scan;
 mod sidak;

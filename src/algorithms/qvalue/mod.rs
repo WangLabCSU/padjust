@@ -19,9 +19,7 @@ use self::smoother::qvalue_smoother;
 
 pub(crate) fn qvalue<T: Float>(input: Sortable<'_, T>, mode: Pi0) {
     let n = input.n();
-    if let Some(mut sorted) = input.sort() {
-        qvalue_impl::<T::Round>(sorted.as_mut_slice(), n, mode);
-    }
+    input.with_sorted(|sorted| qvalue_impl::<T::Round>(sorted, n, mode));
 }
 
 fn qvalue_impl<R: RoundTarget>(sorted: &mut [f64], n: usize, mode: Pi0) {

@@ -9,9 +9,7 @@ use super::scan::min_non_nan;
 
 pub(crate) fn hochberg<T: Float>(input: Sortable<'_, T>) {
     let n = input.n();
-    if let Some(mut sorted) = input.sort() {
-        hochberg_sorted::<T::Round>(sorted.as_mut_slice(), n);
-    }
+    input.with_sorted(|sorted| hochberg_sorted::<T::Round>(sorted, n));
 }
 
 pub(super) fn hochberg_sorted<R: RoundTarget>(sorted: &mut [f64], n: usize) {

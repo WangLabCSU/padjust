@@ -1,155 +1,302 @@
 use alloc::vec::Vec;
 use core::borrow::Borrow;
+use core::mem::MaybeUninit;
 
-use super::super::sorted::Sorted;
 use super::super::validate::Order;
 use super::super::{Float, RawStorage};
+use super::Sealed;
 
-/// Small inputs use a pre-packed `u64` unstable sort instead of radix sorting.
-const SMALL_SORT_LIMIT: usize = 512;
+/// Stack-backed buffer capacity (2 KiB for `values` + `order`).
+/// Above 128 finite elements, `radsort`'s 8-bit radix sort is faster.
+const STACK_LIMIT: usize = 128;
 
-pub(super) fn sort_f32_slice(p: &mut [f32], m: usize, order: Order) -> Option<Sorted<'_, f32>> {
+#[inline]
+pub(super) fn with_sorted_f32_slice(
+    p: &mut [f32],
+    m: usize,
+    order: Order,
+    f: impl FnOnce(&mut [f64]),
+) {
     match order {
         Order::Ascending => {
             if p.last().is_none_or(|&last| last == 0.0) {
-                return None;
+                return;
             }
-            let values: Vec<f64> = p.iter().map(|&v| f64::from(v)).collect();
-            Some(Sorted::sequential(RawStorage::Slice(p), values))
+            with_ordered_f32_slice(p, f);
         }
         Order::Descending => {
             if p.first().is_none_or(|&first| first == 0.0) {
-                return None;
+                return;
             }
-            // `f32` already copies into `Vec<f64>`, so read and write back in
+            // `f32` already widens into `f64`, so read and write back in
             // reverse order without reversing `p` at all.
-            let values: Vec<f64> = p.iter().rev().map(|&v| f64::from(v)).collect();
-            Some(Sorted::reversed_slice(p, values))
+            with_reversed_f32_slice(p, f);
         }
         Order::Unsorted if u32::try_from(p.len()).is_ok() => {
-            if m <= SMALL_SORT_LIMIT {
-                let (order, values) = sort_small_f32(p, m)?;
-                Some(Sorted::packed(RawStorage::Slice(p), order, values))
+            if m <= STACK_LIMIT {
+                with_small_slice(p, m, sort_small_f32, f);
             } else {
                 let radix = radix_order_f32(p, m);
-                from_radix(RawStorage::Slice(p), m, radix)
+                with_radix(RawStorage::Slice(p), m, radix, f);
             }
         }
-        Order::Unsorted => sort_huge_slice(p, m, |slot| slot.abs().to_bits()),
+        Order::Unsorted => {
+            let mut refs = sort_huge_slice(p, m, f32_slot_key);
+            with_ordered_heap_slots(&mut refs, f);
+        }
     }
 }
 
-pub(super) fn sort_f32_slots(mut slots: Vec<&mut f32>, order: Order) -> Option<Sorted<'_, f32>> {
+#[inline]
+pub(super) fn with_sorted_f32_slots(
+    mut slots: Vec<&mut f32>,
+    order: Order,
+    f: impl FnOnce(&mut [f64]),
+) {
     match order {
-        Order::Ascending => from_ordered_slots(slots),
+        Order::Ascending => with_ordered_slots(&mut slots, f),
         Order::Descending => {
             slots.reverse();
-            from_ordered_slots(slots)
+            with_ordered_slots(&mut slots, f);
         }
-        Order::Unsorted if slots.len() <= SMALL_SORT_LIMIT => {
-            let (order, values) = sort_small_f32(&slots, slots.len())?;
-            Some(Sorted::packed(RawStorage::Slots(slots), order, values))
+        Order::Unsorted if slots.len() <= STACK_LIMIT => {
+            with_small_slots(&mut slots, sort_small_f32, f);
         }
         Order::Unsorted => {
             let m = slots.len();
             if u32::try_from(m).is_ok() {
                 let radix = radix_order_f32(&slots, m);
-                from_radix(RawStorage::Slots(slots), m, radix)
+                with_radix(RawStorage::Slots(slots), m, radix, f);
             } else {
-                radsort::sort_by_key(&mut slots, |slot| slot.abs().to_bits());
-                from_ordered_slots(slots)
+                sort_huge_slots(&mut slots, f32_slot_key);
+                with_ordered_heap_slots(&mut slots, f);
             }
         }
     }
 }
 
-pub(super) fn sort_f64_slice(p: &mut [f64], m: usize, order: Order) -> Option<Sorted<'_, f64>> {
+#[inline]
+pub(super) fn with_sorted_f64_slice(
+    p: &mut [f64],
+    m: usize,
+    order: Order,
+    f: impl FnOnce(&mut [f64]),
+) {
+    /// Restores an in-place reversed `f64` slice on both normal return and unwind.
+    struct ReverseGuard<'a>(&'a mut [f64]);
+
+    impl Drop for ReverseGuard<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            self.0.reverse();
+        }
+    }
+
     match order {
         Order::Ascending => {
             // Ordered p-values are nonnegative, so a final zero means all are
-            // zero. Returning `None` preserves each zero's sign without copying.
+            // zero. Skipping `f` preserves each zero's sign without copying.
             if p.last().is_none_or(|&last| last == 0.0) {
-                return None;
+                return;
             }
-            Some(Sorted::in_place(p))
+            f(p);
         }
         Order::Descending => {
             // Descending non-negative values have their maximum at index 0.
             if p.first().is_none_or(|&first| first == 0.0) {
-                return None;
+                return;
             }
-            // Reverse the `f64` slice in place so the algorithm mutates the
-            // caller's buffer directly without allocating a pointer array;
-            // `SortedBuf::Reversed`'s `Drop` reverses it back to original indices.
+            // Reverse the `f64` slice in place so `f` mutates the caller's
+            // buffer directly without allocating; `ReverseOnDrop` restores
+            // original indices on both normal return and unwind.
             p.reverse();
-            Some(Sorted::reversed(p))
+            let guard = ReverseGuard(p);
+            f(guard.0);
         }
         Order::Unsorted if u32::try_from(p.len()).is_ok() => {
-            if m <= SMALL_SORT_LIMIT {
-                let (order, values) = sort_small_f64(p, m)?;
-                Some(Sorted::packed(RawStorage::Slice(p), order, values))
+            if m <= STACK_LIMIT {
+                with_small_slice(p, m, sort_small_f64, f);
             } else {
                 let radix = radix_order_f64(p, m);
-                from_radix(RawStorage::Slice(p), m, radix)
+                with_radix(RawStorage::Slice(p), m, radix, f);
             }
         }
-        Order::Unsorted => sort_huge_slice(p, m, |slot| slot.abs().to_bits()),
+        Order::Unsorted => {
+            let mut refs = sort_huge_slice(p, m, f64_slot_key);
+            with_ordered_heap_slots(&mut refs, f);
+        }
     }
 }
 
-pub(super) fn sort_f64_slots(mut slots: Vec<&mut f64>, order: Order) -> Option<Sorted<'_, f64>> {
+#[inline]
+pub(super) fn with_sorted_f64_slots(
+    mut slots: Vec<&mut f64>,
+    order: Order,
+    f: impl FnOnce(&mut [f64]),
+) {
     match order {
-        Order::Ascending => from_ordered_slots(slots),
+        Order::Ascending => with_ordered_slots(&mut slots, f),
         Order::Descending => {
             // Reversing the `&mut T` pointer vector puts values in ascending
             // order while write-back still writes directly to each original
-            // address, so no second reverse is needed on drop.
+            // address, so no second reverse is needed afterward.
             slots.reverse();
-            from_ordered_slots(slots)
+            with_ordered_slots(&mut slots, f);
         }
-        Order::Unsorted if slots.len() <= SMALL_SORT_LIMIT => {
-            let (order, values) = sort_small_f64(&slots, slots.len())?;
-            Some(Sorted::packed(RawStorage::Slots(slots), order, values))
+        Order::Unsorted if slots.len() <= STACK_LIMIT => {
+            with_small_slots(&mut slots, sort_small_f64, f);
         }
         Order::Unsorted => {
             let m = slots.len();
             if u32::try_from(m).is_ok() {
                 let radix = radix_order_f64(&slots, m);
-                from_radix(RawStorage::Slots(slots), m, radix)
+                with_radix(RawStorage::Slots(slots), m, radix, f);
             } else {
-                // Sort the collected `&mut T` references directly (8 bytes/element on
-                // 64-bit targets) instead of allocating 16-byte `(f64, u32)` pairs.
-                radsort::sort_by_key(&mut slots, |slot| slot.abs().to_bits());
-                from_ordered_slots(slots)
+                sort_huge_slots(&mut slots, f64_slot_key);
+                with_ordered_heap_slots(&mut slots, f);
             }
         }
     }
 }
 
-fn sort_huge_slice<'a, T: Float, K: radsort::Key>(
-    p: &'a mut [T],
-    m: usize,
-    key: impl FnMut(&&'a mut T) -> K,
-) -> Option<Sorted<'a, T>> {
-    let mut refs: Vec<&'a mut T> = if m == p.len() {
-        p.iter_mut().collect()
+#[inline]
+fn with_ordered_f32_slice(p: &mut [f32], f: impl FnOnce(&mut [f64])) {
+    let m = p.len();
+    if m <= STACK_LIMIT {
+        let mut values = [MaybeUninit::<f64>::uninit(); STACK_LIMIT];
+        for (dst, &v) in values[..m].iter_mut().zip(p.iter()) {
+            dst.write(f64::from(v));
+        }
+        // SAFETY: All `m` entries of `values[..m]` were initialized above.
+        let vals = unsafe { core::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<f64>(), m) };
+        f(vals);
+        for (slot, &value) in p.iter_mut().zip(vals.iter()) {
+            *slot = f32::from_f64(value);
+        }
     } else {
-        let mut buf = Vec::with_capacity(m);
-        buf.extend(p.iter_mut().filter(|value| !value.is_nan()));
-        buf
-    };
-    // Validated p-values are nonnegative. Using the magnitude as the key
-    // makes -0 and +0 tie without changing their original bits.
-    radsort::sort_by_key(&mut refs, key);
-    from_ordered_slots(refs)
+        let mut values: Vec<f64> = p.iter().map(|&v| f64::from(v)).collect();
+        f(&mut values);
+        for (slot, &value) in p.iter_mut().zip(values.iter()) {
+            *slot = f32::from_f64(value);
+        }
+    }
 }
 
-fn from_ordered_slots<T: Float>(slots: Vec<&mut T>) -> Option<Sorted<'_, T>> {
-    if slots.last().is_none_or(|last| **last == T::ZERO) {
-        return None;
+#[inline]
+fn with_reversed_f32_slice(p: &mut [f32], f: impl FnOnce(&mut [f64])) {
+    let m = p.len();
+    if m <= STACK_LIMIT {
+        let mut values = [MaybeUninit::<f64>::uninit(); STACK_LIMIT];
+        for (dst, &v) in values[..m].iter_mut().zip(p.iter().rev()) {
+            dst.write(f64::from(v));
+        }
+        // SAFETY: All `m` entries of `values[..m]` were initialized above.
+        let vals = unsafe { core::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<f64>(), m) };
+        f(vals);
+        for (slot, &value) in p.iter_mut().rev().zip(vals.iter()) {
+            *slot = f32::from_f64(value);
+        }
+    } else {
+        let mut values: Vec<f64> = p.iter().rev().map(|&v| f64::from(v)).collect();
+        f(&mut values);
+        for (slot, &value) in p.iter_mut().rev().zip(values.iter()) {
+            *slot = f32::from_f64(value);
+        }
     }
-    let values: Vec<f64> = slots.iter().map(|slot| (**slot).into()).collect();
-    Some(Sorted::sequential(RawStorage::Slots(slots), values))
+}
+
+#[inline]
+fn f32_slot_key(slot: &&mut f32) -> u32 {
+    slot.abs().to_bits()
+}
+
+#[inline]
+fn f64_slot_key(slot: &&mut f64) -> u64 {
+    slot.abs().to_bits()
+}
+
+#[inline]
+fn with_ordered_slots<T: Float>(slots: &mut [&mut T], f: impl FnOnce(&mut [f64])) {
+    if slots.len() <= STACK_LIMIT {
+        if slots.last().is_none_or(|last| **last == T::ZERO) {
+            return;
+        }
+        let m = slots.len();
+        let mut values = [MaybeUninit::<f64>::uninit(); STACK_LIMIT];
+        for (dst, slot) in values[..m].iter_mut().zip(slots.iter()) {
+            dst.write((**slot).into());
+        }
+        // SAFETY: All `m` entries of `values[..m]` were initialized above.
+        let vals = unsafe { core::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<f64>(), m) };
+        f(vals);
+        for (slot, &value) in slots.iter_mut().zip(vals.iter()) {
+            **slot = T::from_f64(value);
+        }
+    } else {
+        with_ordered_heap_slots(slots, f);
+    }
+}
+
+fn with_ordered_heap_slots<T: Float>(slots: &mut [&mut T], f: impl FnOnce(&mut [f64])) {
+    if slots.last().is_none_or(|last| **last == T::ZERO) {
+        return;
+    }
+    let mut values: Vec<f64> = slots.iter().map(|slot| (**slot).into()).collect();
+    f(&mut values);
+    for (slot, &value) in slots.iter_mut().zip(values.iter()) {
+        **slot = T::from_f64(value);
+    }
+}
+
+#[inline]
+fn with_small_slice<T: Float>(
+    p: &mut [T],
+    m: usize,
+    sort: impl for<'o, 'v> FnOnce(
+        &[T],
+        &'o mut [MaybeUninit<u64>],
+        &'v mut [MaybeUninit<f64>],
+    ) -> Option<(&'o [u64], &'v mut [f64])>,
+    f: impl FnOnce(&mut [f64]),
+) {
+    debug_assert!(m <= STACK_LIMIT);
+    let mut order_uninit = [MaybeUninit::<u64>::uninit(); STACK_LIMIT];
+    let mut values_uninit = [MaybeUninit::<f64>::uninit(); STACK_LIMIT];
+    let Some((order, vals)) = sort(p, &mut order_uninit[..m], &mut values_uninit[..m]) else {
+        return;
+    };
+    f(vals);
+    let ptr = p.as_mut_ptr();
+    for (&entry, &value) in order.iter().zip(vals.iter()) {
+        let idx = (entry & 0xffff_ffff) as usize;
+        // SAFETY: Every index packed into `order` came from `0..p.len()`.
+        unsafe { *ptr.add(idx) = T::from_f64(value) };
+    }
+}
+
+#[inline]
+fn with_small_slots<'a, T: Float>(
+    slots: &mut [&'a mut T],
+    sort: impl for<'o, 'v> FnOnce(
+        &[&'a mut T],
+        &'o mut [MaybeUninit<u64>],
+        &'v mut [MaybeUninit<f64>],
+    ) -> Option<(&'o [u64], &'v mut [f64])>,
+    f: impl FnOnce(&mut [f64]),
+) {
+    let m = slots.len();
+    debug_assert!(m <= STACK_LIMIT);
+    let mut order_uninit = [MaybeUninit::<u64>::uninit(); STACK_LIMIT];
+    let mut values_uninit = [MaybeUninit::<f64>::uninit(); STACK_LIMIT];
+    let Some((order, vals)) = sort(slots, &mut order_uninit[..m], &mut values_uninit[..m]) else {
+        return;
+    };
+    f(vals);
+    for (&entry, &value) in order.iter().zip(vals.iter()) {
+        let idx = (entry & 0xffff_ffff) as usize;
+        // SAFETY: Every index packed into `order` came from `0..slots.len()`.
+        unsafe { **slots.get_unchecked_mut(idx) = T::from_f64(value) };
+    }
 }
 
 /// Result of radix-ordering `m` finite elements whose original indices fit in `u32`.
@@ -162,50 +309,109 @@ enum RadixOrder {
         values: Vec<f64>,
     },
 }
-fn from_radix<T: Float>(
+
+fn with_radix<T: Float>(
     storage: RawStorage<'_, T>,
     m: usize,
     radix: RadixOrder,
-) -> Option<Sorted<'_, T>> {
+    f: impl FnOnce(&mut [f64]),
+) {
     match radix {
-        RadixOrder::AllZero => None,
+        RadixOrder::AllZero => {}
         RadixOrder::Uniform(value) => {
-            let values = alloc::vec![value; m];
-            Some(match storage {
+            let mut values = alloc::vec![value; m];
+            f(&mut values);
+            match storage {
                 RawStorage::Slice(slice) if m == slice.len() => {
-                    Sorted::sequential(RawStorage::Slice(slice), values)
+                    for (slot, &v) in slice.iter_mut().zip(values.iter()) {
+                        *slot = T::from_f64(v);
+                    }
                 }
-                RawStorage::Slice(slice) => Sorted::sparse_slice(slice, values),
-                RawStorage::Slots(slots) => Sorted::sequential(RawStorage::Slots(slots), values),
-            })
+                RawStorage::Slice(slice) => {
+                    let mut out = values.iter().copied();
+                    for slot in slice.iter_mut() {
+                        if !slot.is_nan() {
+                            if let Some(v) = out.next() {
+                                *slot = T::from_f64(v);
+                            }
+                        }
+                    }
+                }
+                RawStorage::Slots(mut slots) => {
+                    for (slot, &v) in slots.iter_mut().zip(values.iter()) {
+                        **slot = T::from_f64(v);
+                    }
+                }
+            }
         }
-        RadixOrder::Sorted { order, values } => Some(Sorted::radix(storage, order, values)),
+        RadixOrder::Sorted { order, mut values } => {
+            f(&mut values);
+            match storage {
+                RawStorage::Slice(slice) => {
+                    for (&(_, i), &v) in order.iter().zip(values.iter()) {
+                        slice[i as usize] = T::from_f64(v);
+                    }
+                }
+                RawStorage::Slots(mut slots) => {
+                    for (&(_, i), &v) in order.iter().zip(values.iter()) {
+                        *slots[i as usize] = T::from_f64(v);
+                    }
+                }
+            }
+        }
     }
 }
 
-/// Pre-packs `(key << 32) | idx` into `u64` for all `m` finite elements so
-/// `sort_unstable()` sorts bare integers with no indirect loads, preserving
-/// input order on ties (including signed zeros) via the lower 32-bit index.
-fn pack_u64<T: Float, S: Borrow<T>>(
-    slots: &[S],
+#[cold]
+#[inline(never)]
+fn sort_huge_slice<'a, T: Float, K: radsort::Key>(
+    p: &'a mut [T],
     m: usize,
-    mut key: impl FnMut(T) -> u32,
-) -> Vec<u64> {
-    if m == slots.len() {
-        slots
-            .iter()
-            .enumerate()
-            .map(|(i, slot)| {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "caller verified slots.len() fits in u32"
-                )]
-                let idx = u64::from(i as u32);
-                (u64::from(key(*slot.borrow())) << 32) | idx
-            })
-            .collect()
+    key: impl FnMut(&&'a mut T) -> K,
+) -> Vec<&'a mut T> {
+    let mut refs: Vec<&'a mut T> = if m == p.len() {
+        p.iter_mut().collect()
     } else {
         let mut buf = Vec::with_capacity(m);
+        buf.extend(p.iter_mut().filter(|value| !value.is_nan()));
+        buf
+    };
+    sort_huge_slots(&mut refs, key);
+    refs
+}
+
+#[cold]
+#[inline(never)]
+fn sort_huge_slots<'a, T: Float, K: radsort::Key>(
+    slots: &mut [&'a mut T],
+    key: impl FnMut(&&'a mut T) -> K,
+) {
+    // Validated p-values are nonnegative. Using the magnitude as the key
+    // makes -0 and +0 tie without changing their original bits.
+    radsort::sort_by_key(slots, key);
+}
+
+/// Pre-packs `(key << 32) | idx` into `order_uninit` for all `m` finite entries
+/// so `sort_unstable()` sorts bare integers with zero heap allocation and
+/// preserves input order on ties (including signed zeros) via the low 32-bit index.
+#[inline]
+fn pack_stack<'a, T: Float, S: Borrow<T>>(
+    slots: &[S],
+    order_uninit: &'a mut [MaybeUninit<u64>],
+    mut key: impl FnMut(T) -> u32,
+) -> &'a mut [u64] {
+    let m = order_uninit.len();
+    if m == slots.len() {
+        for (i, (dst, slot)) in order_uninit.iter_mut().zip(slots.iter()).enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "caller verified slots.len() fits in u32"
+            )]
+            let idx = u64::from(i as u32);
+            dst.write((u64::from(key(*slot.borrow())) << 32) | idx);
+        }
+    } else {
+        let mut out = 0_usize;
         for (i, slot) in slots.iter().enumerate() {
             let value = *slot.borrow();
             if !value.is_nan() {
@@ -214,52 +420,71 @@ fn pack_u64<T: Float, S: Borrow<T>>(
                     reason = "caller verified slots.len() fits in u32"
                 )]
                 let idx = u64::from(i as u32);
-                buf.push((u64::from(key(value)) << 32) | idx);
+                order_uninit[out].write((u64::from(key(value)) << 32) | idx);
+                out += 1;
             }
         }
-        debug_assert_eq!(buf.len(), m);
-        buf
+        debug_assert_eq!(out, m);
     }
+    // SAFETY: All `m` entries of `order_uninit` were initialized above.
+    unsafe { core::slice::from_raw_parts_mut(order_uninit.as_mut_ptr().cast::<u64>(), m) }
 }
 
-fn sort_small_f32<S: Borrow<f32>>(slots: &[S], m: usize) -> Option<(Vec<u64>, Vec<f64>)> {
+#[inline]
+fn sort_small_f32<'o, 'v, S: Borrow<f32>>(
+    slots: &[S],
+    order_uninit: &'o mut [MaybeUninit<u64>],
+    vals_uninit: &'v mut [MaybeUninit<f64>],
+) -> Option<(&'o [u64], &'v mut [f64])> {
+    let m = order_uninit.len();
+    debug_assert_eq!(vals_uninit.len(), m);
     // Non-negative `f32` bit patterns fit completely in the upper 32 bits, so
     // sorting the packed `u64` entries is exact with no refinement needed.
-    let mut order = pack_u64(slots, m, |v: f32| v.abs().to_bits());
+    let order = pack_stack(slots, order_uninit, |v: f32| v.abs().to_bits());
     order.sort_unstable();
-    let values: Vec<f64> = order
-        .iter()
-        .map(|&entry| f64::from(*slots[(entry & 0xffff_ffff) as usize].borrow()))
-        .collect();
-    if values.last().is_none_or(|&v| v == 0.0) {
-        return None;
+
+    for (dst, &entry) in vals_uninit.iter_mut().zip(order.iter()) {
+        let idx = (entry & 0xffff_ffff) as usize;
+        // SAFETY: Every index packed into `order` came from `0..slots.len()`.
+        let value = *unsafe { slots.get_unchecked(idx) }.borrow();
+        dst.write(f64::from(value));
     }
-    Some((order, values))
+    // SAFETY: All `m` entries of `vals_uninit` were initialized above.
+    let vals =
+        unsafe { core::slice::from_raw_parts_mut(vals_uninit.as_mut_ptr().cast::<f64>(), m) };
+    (vals[m - 1] != 0.0).then_some((&*order, vals))
 }
 
-fn sort_small_f64<S: Borrow<f64>>(slots: &[S], m: usize) -> Option<(Vec<u64>, Vec<f64>)> {
-    let mut order = pack_u64(slots, m, |v: f64| (v.abs().to_bits() >> 32) as u32);
+#[inline]
+fn sort_small_f64<'o, 'v, S: Borrow<f64>>(
+    slots: &[S],
+    order_uninit: &'o mut [MaybeUninit<u64>],
+    vals_uninit: &'v mut [MaybeUninit<f64>],
+) -> Option<(&'o [u64], &'v mut [f64])> {
+    let m = order_uninit.len();
+    debug_assert_eq!(vals_uninit.len(), m);
+    let order = pack_stack(slots, order_uninit, |v: f64| {
+        (v.abs().to_bits() >> 32) as u32
+    });
     order.sort_unstable();
 
     let mut has_inversion = false;
     let mut prev = 0.0_f64;
-    let mut values: Vec<f64> = order
-        .iter()
-        .map(|&entry| {
-            let value = *slots[(entry & 0xffff_ffff) as usize].borrow();
-            has_inversion |= prev > value;
-            prev = value;
-            value
-        })
-        .collect();
-
+    for (dst, &entry) in vals_uninit.iter_mut().zip(order.iter()) {
+        let idx = (entry & 0xffff_ffff) as usize;
+        // SAFETY: Every index packed into `order` came from `0..slots.len()`.
+        let value = *unsafe { slots.get_unchecked(idx) }.borrow();
+        has_inversion |= prev > value;
+        prev = value;
+        dst.write(value);
+    }
+    // SAFETY: All `m` entries of `vals_uninit` were initialized above.
+    let vals =
+        unsafe { core::slice::from_raw_parts_mut(vals_uninit.as_mut_ptr().cast::<f64>(), m) };
     if has_inversion {
-        refine_packed_f64(&mut order, &mut values);
+        refine_packed_f64(order, vals);
     }
-    if values.last().is_none_or(|&v| v == 0.0) {
-        return None;
-    }
-    Some((order, values))
+    (vals[m - 1] != 0.0).then_some((&*order, vals))
 }
 
 /// Resolves inversions within contiguous runs sharing the same upper 32 bits
@@ -518,7 +743,7 @@ fn refine_tied_f64_run<S: Borrow<f64>>(slots: &[S], run: &mut [(u32, u32)]) {
     if sorted {
         return;
     }
-    if run.len() <= SMALL_SORT_LIMIT {
+    if run.len() <= STACK_LIMIT {
         // Original index `idx` preserves stability without allocating a merge buffer.
         run.sort_unstable_by_key(|&(low, idx)| (low, idx));
     } else {
@@ -534,40 +759,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sort_f64_slice_ascending_exposes_slice_in_place() {
+    fn with_sorted_f64_slice_ascending_mutates_in_place() {
         let mut values = [0.0_f64, 0.01, 0.2, 0.5, 1.0];
-        let mut sorted = sort_f64_slice(&mut values, 5, Order::Ascending).expect("non-zero");
-        assert_eq!(sorted.as_mut_slice(), &[0.0, 0.01, 0.2, 0.5, 1.0]);
+        with_sorted_f64_slice(&mut values, 5, Order::Ascending, |sorted| {
+            assert_eq!(sorted, &[0.0, 0.01, 0.2, 0.5, 1.0]);
+            sorted[1] = 0.05;
+        });
+        assert_eq!(
+            values.map(f64::to_bits),
+            [0.0_f64, 0.05, 0.2, 0.5, 1.0].map(f64::to_bits)
+        );
     }
 
     #[test]
-    fn sort_f64_slice_descending_preserves_ties_and_signed_zeros() {
+    fn with_sorted_f64_slice_descending_preserves_ties_and_signed_zeros() {
         let mut values = [1.0_f64, 0.5, 0.5, 0.2, -0.0, 0.0];
-        {
-            let mut sorted = sort_f64_slice(&mut values, 6, Order::Descending).expect("non-zero");
-            for slot in sorted.as_mut_slice() {
+        with_sorted_f64_slice(&mut values, 6, Order::Descending, |sorted| {
+            for slot in sorted {
                 if *slot != 0.0 {
                     *slot *= 0.5;
                 }
             }
-        }
+        });
         assert_eq!(
             values.map(f64::to_bits),
             [0.5_f64, 0.25, 0.25, 0.1, -0.0, 0.0].map(f64::to_bits)
         );
     }
 
+    #[cfg(feature = "std")]
     #[test]
-    fn sort_f32_slice_descending_preserves_signed_zeros() {
+    fn with_sorted_f64_slice_descending_restores_original_order_on_panic() {
+        let mut values = [1.0_f64, 0.5, 0.2, -0.0, 0.0];
+        let expected = values.map(f64::to_bits);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_sorted_f64_slice(&mut values, 5, Order::Descending, |_| {
+                panic!("simulated callback panic");
+            });
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(values.map(f64::to_bits), expected);
+    }
+
+    #[test]
+    fn with_sorted_f32_slice_ascending_preserves_signed_zeros() {
+        let mut values = [-0.0_f32, 0.0, 0.5, 1.0];
+        with_sorted_f32_slice(&mut values, 4, Order::Ascending, |sorted| {
+            sorted[2] = 0.25;
+        });
+        assert_eq!(
+            values.map(f32::to_bits),
+            [-0.0_f32, 0.0, 0.25, 1.0].map(f32::to_bits)
+        );
+    }
+
+    #[test]
+    fn with_sorted_f32_slice_descending_preserves_signed_zeros() {
         let mut values = [1.0_f32, 0.5, -0.0, 0.0];
-        {
-            let mut sorted = sort_f32_slice(&mut values, 4, Order::Descending).expect("non-zero");
-            for slot in sorted.as_mut_slice() {
+        with_sorted_f32_slice(&mut values, 4, Order::Descending, |sorted| {
+            for slot in sorted {
                 if *slot != 0.0 {
                     *slot *= 0.5;
                 }
             }
-        }
+        });
         assert_eq!(
             values.map(f32::to_bits),
             [0.5_f32, 0.25, -0.0, 0.0].map(f32::to_bits)
@@ -575,9 +830,115 @@ mod tests {
     }
 
     #[test]
-    fn sort_f64_slice_descending_all_zeros_returns_none_and_keeps_signs() {
+    fn with_ordered_f32_slice_heap_path_writes_back_values() {
+        let len = STACK_LIMIT + 1;
+        let mut values: Vec<f32> = (0..len).map(|i| (i as f32) / (len as f32)).collect();
+        with_ordered_f32_slice(&mut values, |sorted| {
+            sorted[0] = 0.125;
+            sorted[len - 1] = 1.0;
+        });
+        assert_eq!(values[0].to_bits(), 0.125_f32.to_bits());
+        assert_eq!(values[len - 1].to_bits(), 1.0_f32.to_bits());
+    }
+
+    #[test]
+    fn with_reversed_f32_slice_heap_path_writes_back_in_reverse_order() {
+        let len = STACK_LIMIT + 1;
+        let mut values: Vec<f32> = (0..len).rev().map(|i| (i as f32) / (len as f32)).collect();
+        with_reversed_f32_slice(&mut values, |sorted| {
+            sorted[0] = 0.125;
+            sorted[len - 1] = 1.0;
+        });
+        assert_eq!(values[len - 1].to_bits(), 0.125_f32.to_bits());
+        assert_eq!(values[0].to_bits(), 1.0_f32.to_bits());
+    }
+
+    #[test]
+    fn with_ordered_slots_stack_path_writes_back_in_slot_order() {
+        let mut values = [0.2_f32, f32::NAN, 0.5];
+        let nan_bits = values[1].to_bits();
+        let mut slots: Vec<&mut f32> = values.iter_mut().filter(|v| !v.is_nan()).collect();
+        with_ordered_slots(&mut slots, |sorted| {
+            sorted.copy_from_slice(&[0.25, 0.75]);
+        });
+        assert_eq!(values[0].to_bits(), 0.25_f32.to_bits());
+        assert_eq!(values[1].to_bits(), nan_bits);
+        assert_eq!(values[2].to_bits(), 0.75_f32.to_bits());
+    }
+
+    #[test]
+    fn with_ordered_heap_slots_writes_back_in_slot_order() {
+        let mut values = [0.2_f64, f64::NAN, 0.5];
+        let nan_bits = values[1].to_bits();
+        let mut slots: Vec<&mut f64> = values.iter_mut().filter(|v| !v.is_nan()).collect();
+        with_ordered_heap_slots(&mut slots, |sorted| {
+            sorted.copy_from_slice(&[0.25, 0.75]);
+        });
+        assert_eq!(values[0].to_bits(), 0.25_f64.to_bits());
+        assert_eq!(values[1].to_bits(), nan_bits);
+        assert_eq!(values[2].to_bits(), 0.75_f64.to_bits());
+    }
+
+    #[test]
+    fn with_ordered_heap_slots_skips_callback_when_all_zeros() {
+        let mut values = [-0.0_f64, 0.0];
+        let mut slots: Vec<&mut f64> = values.iter_mut().collect();
+        let mut called = false;
+        with_ordered_heap_slots(&mut slots, |_| called = true);
+        assert!(!called);
+        assert_eq!(values.map(f64::to_bits), [-0.0_f64, 0.0].map(f64::to_bits));
+    }
+
+    #[test]
+    fn sort_huge_slice_filters_nans_and_orders_finite_slots() {
+        let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+        let mut values = [0.5_f64, nan, -0.0, 0.25, 0.0];
+        let refs = sort_huge_slice(&mut values, 4, f64_slot_key);
+        let ordered: Vec<u64> = refs.iter().map(|slot| slot.to_bits()).collect();
+        assert_eq!(ordered, [-0.0_f64, 0.0, 0.25, 0.5].map(f64::to_bits));
+    }
+
+    #[test]
+    fn with_radix_uniform_sparse_slice_writes_only_non_nan_positions() {
+        let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+        let mut values = [0.25_f64, nan, 0.25, nan];
+        with_radix(
+            RawStorage::Slice(&mut values),
+            2,
+            RadixOrder::Uniform(0.25),
+            |sorted| {
+                sorted.copy_from_slice(&[0.5, 0.75]);
+            },
+        );
+        assert_eq!(
+            values.map(f64::to_bits),
+            [0.5_f64, nan, 0.75, nan].map(f64::to_bits)
+        );
+    }
+
+    #[test]
+    fn with_radix_sorted_slots_scatters_by_pair_indices() {
+        let mut values = [0.8_f64, 0.2, 0.4];
+        let slots: Vec<&mut f64> = values.iter_mut().collect();
+        let radix = RadixOrder::Sorted {
+            order: vec![(10, 1), (20, 2), (30, 0)],
+            values: vec![0.2, 0.4, 0.8],
+        };
+        with_radix(RawStorage::Slots(slots), 3, radix, |sorted| {
+            sorted.copy_from_slice(&[0.3, 0.6, 1.0]);
+        });
+        assert_eq!(
+            values.map(f64::to_bits),
+            [1.0_f64, 0.3, 0.6].map(f64::to_bits)
+        );
+    }
+
+    #[test]
+    fn with_sorted_f64_slice_descending_all_zeros_skips_callback_and_keeps_signs() {
         let mut values = [-0.0_f64, 0.0, -0.0];
-        assert!(sort_f64_slice(&mut values, 3, Order::Descending).is_none());
+        let mut called = false;
+        with_sorted_f64_slice(&mut values, 3, Order::Descending, |_| called = true);
+        assert!(!called);
         assert_eq!(
             values.map(f64::to_bits),
             [-0.0_f64, 0.0, -0.0].map(f64::to_bits)
@@ -585,9 +946,11 @@ mod tests {
     }
 
     #[test]
-    fn sort_f32_slice_descending_all_zeros_returns_none_and_keeps_signs() {
+    fn with_sorted_f32_slice_descending_all_zeros_skips_callback_and_keeps_signs() {
         let mut values = [-0.0_f32, 0.0, -0.0];
-        assert!(sort_f32_slice(&mut values, 3, Order::Descending).is_none());
+        let mut called = false;
+        with_sorted_f32_slice(&mut values, 3, Order::Descending, |_| called = true);
+        assert!(!called);
         assert_eq!(
             values.map(f32::to_bits),
             [-0.0_f32, 0.0, -0.0].map(f32::to_bits)
@@ -595,35 +958,41 @@ mod tests {
     }
 
     #[test]
-    fn sort_f64_slots_preserves_signed_zero_order() {
+    fn with_sorted_f64_slots_preserves_signed_zero_order() {
         let mut values = [0.2_f64, -0.0, 0.0, 0.01, 1.0];
         let slots: Vec<&mut f64> = values.iter_mut().collect();
-        let mut sorted = sort_f64_slots(slots, Order::Unsorted).expect("non-zero");
-        assert_eq!(
-            sorted
-                .as_mut_slice()
-                .iter()
-                .map(|x| x.to_bits())
-                .collect::<Vec<_>>(),
-            [-0.0_f64, 0.0, 0.01, 0.2, 1.0].map(f64::to_bits)
-        );
+        let mut observed = Vec::new();
+        with_sorted_f64_slots(slots, Order::Unsorted, |sorted| {
+            observed = sorted.iter().map(|x| x.to_bits()).collect();
+        });
+        assert_eq!(observed, [-0.0_f64, 0.0, 0.01, 0.2, 1.0].map(f64::to_bits));
     }
 
     #[test]
     fn sort_small_f64_distinguishes_adjacent_values() {
         let base = 0.5_f64.to_bits();
-        let values: Vec<f64> = (0..128_u64)
+        let values: Vec<f64> = (0..STACK_LIMIT as u64)
             .rev()
             .map(|i| f64::from_bits(base + i))
             .collect();
-        let (_, ordered) = sort_small_f64(&values, values.len()).expect("non-zero");
-        assert!(ordered.iter().map(|v| v.to_bits()).eq(base..base + 128));
+        let mut order_u = [MaybeUninit::<u64>::uninit(); STACK_LIMIT];
+        let mut ordered_u = [MaybeUninit::<f64>::uninit(); STACK_LIMIT];
+        let (_, ordered) = sort_small_f64(&values, &mut order_u, &mut ordered_u).expect("non-zero");
+        assert!(
+            ordered
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(base..base + STACK_LIMIT as u64)
+        );
     }
 
     #[test]
     fn sort_small_f64_keeps_ties_and_signed_zeros_in_input_order() {
         let values = [0.5_f64, 0.0, -0.0, 0.5, 0.25];
-        let (order, ordered) = sort_small_f64(&values, 5).expect("non-zero");
+        let mut order_u = [MaybeUninit::<u64>::uninit(); 5];
+        let mut ordered_u = [MaybeUninit::<f64>::uninit(); 5];
+        let (order, ordered) =
+            sort_small_f64(&values, &mut order_u, &mut ordered_u).expect("non-zero");
         let indices: Vec<u64> = order.iter().map(|&e| e & 0xffff_ffff).collect();
         assert_eq!(indices, [1, 2, 4, 0, 3]);
         assert_eq!(
@@ -643,7 +1012,10 @@ mod tests {
             0.0,
             f32::MIN_POSITIVE,
         ];
-        let (order, ordered) = sort_small_f32(&values, 5).expect("non-zero");
+        let mut order_u = [MaybeUninit::<u64>::uninit(); 5];
+        let mut ordered_u = [MaybeUninit::<f64>::uninit(); 5];
+        let (order, ordered) =
+            sort_small_f32(&values, &mut order_u, &mut ordered_u).expect("non-zero");
         let indices: Vec<u64> = order.iter().map(|&e| e & 0xffff_ffff).collect();
         assert_eq!(indices, [3, 4, 2, 0, 5]);
         assert_eq!(
@@ -663,11 +1035,14 @@ mod tests {
     fn refine_packed_f64_swaps_inverted_pair() {
         let base = 0.75_f64.to_bits();
         let values = [f64::from_bits(base + 2), f64::from_bits(base + 1)];
-        let mut order = pack_u64(&values, 2, |v: f64| (v.abs().to_bits() >> 32) as u32);
+        let mut order_u = [MaybeUninit::<u64>::uninit(); 2];
+        let order = pack_stack(&values, &mut order_u, |v: f64| {
+            (v.abs().to_bits() >> 32) as u32
+        });
         order.sort_unstable();
         let mut gathered = values.to_vec();
 
-        refine_packed_f64(&mut order, &mut gathered);
+        refine_packed_f64(order, &mut gathered);
 
         assert_eq!(
             order.iter().map(|&e| e & 0xffff_ffff).collect::<Vec<_>>(),
@@ -682,11 +1057,14 @@ mod tests {
     #[test]
     fn refine_packed_f64_insertion_sorts_small_colliding_run_stably() {
         let values = [f64::from_bits(2), -0.0, 0.0, f64::from_bits(1)];
-        let mut order = pack_u64(&values, 4, |v: f64| (v.abs().to_bits() >> 32) as u32);
+        let mut order_u = [MaybeUninit::<u64>::uninit(); 4];
+        let order = pack_stack(&values, &mut order_u, |v: f64| {
+            (v.abs().to_bits() >> 32) as u32
+        });
         order.sort_unstable();
         let mut gathered = values.to_vec();
 
-        refine_packed_f64(&mut order, &mut gathered);
+        refine_packed_f64(order, &mut gathered);
 
         assert_eq!(
             order.iter().map(|&e| e & 0xffff_ffff).collect::<Vec<_>>(),
@@ -705,7 +1083,8 @@ mod tests {
             .rev()
             .map(|k| f64::from_bits(base + (k % 20)))
             .collect();
-        let mut order = pack_u64(&values, values.len(), |v: f64| {
+        let mut order_u = [MaybeUninit::<u64>::uninit(); 40];
+        let order = pack_stack(&values, &mut order_u, |v: f64| {
             (v.abs().to_bits() >> 32) as u32
         });
         order.sort_unstable();
@@ -714,7 +1093,7 @@ mod tests {
             .map(|&e| values[(e & 0xffff_ffff) as usize])
             .collect();
 
-        refine_packed_f64(&mut order, &mut gathered);
+        refine_packed_f64(order, &mut gathered);
 
         // Each distinct value `base + r` appeared at index `19 - r` and `39 - r`.
         for r in 0..20_usize {
@@ -875,32 +1254,58 @@ mod tests {
     }
 
     #[test]
-    fn sort_f64_slice_and_slots_agree_across_small_and_radix_boundaries() {
-        for len in [SMALL_SORT_LIMIT, SMALL_SORT_LIMIT + 1] {
-            let mut slice_vals = vec![1.0_f64; len];
-            slice_vals[..5].copy_from_slice(&[0.5, 0.0, -0.0, 0.5, 0.25]);
-            let mut slot_vals = slice_vals.clone();
+    fn with_sorted_f64_slice_small_unsorted_scatters_back_in_rank_order() {
+        let mut values = [0.5_f64, 0.0, -0.0, 0.5, 0.25];
+        with_sorted_f64_slice(&mut values, 5, Order::Unsorted, |sorted| {
+            sorted.copy_from_slice(&[0.0, 0.1, 0.2, 0.3, 0.4]);
+        });
+        assert_eq!(
+            values.map(f64::to_bits),
+            [0.3_f64, 0.0, 0.1, 0.4, 0.2].map(f64::to_bits)
+        );
+    }
 
-            {
-                let mut sorted =
-                    sort_f64_slice(&mut slice_vals, len, Order::Unsorted).expect("non-zero");
-                for (rank, slot) in sorted.as_mut_slice().iter_mut().enumerate() {
-                    *slot = rank as f64;
-                }
-            }
-            {
-                let slots: Vec<&mut f64> = slot_vals.iter_mut().collect();
-                let mut sorted = sort_f64_slots(slots, Order::Unsorted).expect("non-zero");
-                for (rank, slot) in sorted.as_mut_slice().iter_mut().enumerate() {
-                    *slot = rank as f64;
-                }
-            }
+    #[test]
+    fn with_sorted_f64_slice_radix_unsorted_scatters_back_in_rank_order() {
+        let len = STACK_LIMIT + 1;
+        let mut values = vec![1.0_f64; len];
+        values[..5].copy_from_slice(&[0.5, 0.0, -0.0, 0.5, 0.25]);
+        with_sorted_f64_slice(&mut values, len, Order::Unsorted, |sorted| {
+            sorted[..5].copy_from_slice(&[0.0, 0.1, 0.2, 0.3, 0.4]);
+        });
+        assert_eq!(
+            values[..5].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            [0.3_f64, 0.0, 0.1, 0.4, 0.2].map(f64::to_bits)
+        );
+        assert!(values[5..].iter().all(|v| v.to_bits() == 1.0_f64.to_bits()));
+    }
 
-            assert_eq!(&slice_vals[..5], &[3.0, 0.0, 1.0, 4.0, 2.0]);
-            assert_eq!(
-                slice_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                slot_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-            );
-        }
+    #[test]
+    fn with_sorted_f64_slots_small_unsorted_scatters_back_in_rank_order() {
+        let mut values = [0.5_f64, 0.0, -0.0, 0.5, 0.25];
+        let slots: Vec<&mut f64> = values.iter_mut().collect();
+        with_sorted_f64_slots(slots, Order::Unsorted, |sorted| {
+            sorted.copy_from_slice(&[0.0, 0.1, 0.2, 0.3, 0.4]);
+        });
+        assert_eq!(
+            values.map(f64::to_bits),
+            [0.3_f64, 0.0, 0.1, 0.4, 0.2].map(f64::to_bits)
+        );
+    }
+
+    #[test]
+    fn with_sorted_f64_slots_radix_unsorted_scatters_back_in_rank_order() {
+        let len = STACK_LIMIT + 1;
+        let mut values = vec![1.0_f64; len];
+        values[..5].copy_from_slice(&[0.5, 0.0, -0.0, 0.5, 0.25]);
+        let slots: Vec<&mut f64> = values.iter_mut().collect();
+        with_sorted_f64_slots(slots, Order::Unsorted, |sorted| {
+            sorted[..5].copy_from_slice(&[0.0, 0.1, 0.2, 0.3, 0.4]);
+        });
+        assert_eq!(
+            values[..5].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            [0.3_f64, 0.0, 0.1, 0.4, 0.2].map(f64::to_bits)
+        );
+        assert!(values[5..].iter().all(|v| v.to_bits() == 1.0_f64.to_bits()));
     }
 }

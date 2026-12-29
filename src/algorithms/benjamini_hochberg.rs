@@ -6,9 +6,7 @@ use super::scan::cummin_ratio;
 
 pub(crate) fn benjamini_hochberg<T: Float>(input: Sortable<'_, T>) {
     let n = input.n();
-    if let Some(mut sorted) = input.sort() {
-        benjamini_hochberg_sorted::<T::Round>(sorted.as_mut_slice(), n);
-    }
+    input.with_sorted(|sorted| benjamini_hochberg_sorted::<T::Round>(sorted, n));
 }
 
 pub(super) fn benjamini_hochberg_sorted<R: RoundTarget>(sorted: &mut [f64], n: usize) {
