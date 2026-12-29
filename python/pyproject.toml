@@ -1,0 +1,41 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "padjust"
+version = "0.0.1"
+description = "Correctly rounded multiple-testing p-value adjustment powered by Rust"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Yun Peng", email = "pengyun.me@outlook.com" }]
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.21"]
+keywords = ["statistics", "p-value", "multiple-testing", "fdr", "bonferroni", "qvalue"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+[project.urls]
+Homepage = "https://github.com/Yunuuuu/padjust"
+Repository = "https://github.com/Yunuuuu/padjust"
+
+[tool.maturin]
+python-source = "."
+module-name = "padjust._padjust"
+features = ["pyo3/extension-module"]
+
+[dependency-groups]
+dev = ["pytest>=8.0", "maturin>=1.7,<2.0"]
