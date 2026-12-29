@@ -5,11 +5,25 @@ correctly rounded IEEE 754 multiple-testing p-value adjustment powered by Rust.
 
 ## Installation
 
-Requires Rust (`cargo` / `rustc >= 1.85`):
+Install prebuilt binaries from [R-universe](https://yunuuuu.r-universe.dev)
+(no Rust toolchain required):
 
 ```r
-# Install from a local checkout
-install.packages(".", repos = NULL, type = "source")
+install.packages(
+  "padjust",
+  repos = c("https://yunuuuu.r-universe.dev", "https://cloud.r-project.org")
+)
+```
+
+Or install the development version from GitHub (requires Rust `cargo` /
+`rustc >= 1.85`):
+
+```r
+# Using pak
+pak::pak("Yunuuuu/padjust/r")
+
+# Or using remotes
+remotes::install_github("Yunuuuu/padjust", subdir = "r")
 ```
 
 ## Usage
