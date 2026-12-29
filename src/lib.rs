@@ -893,32 +893,39 @@ mod tests {
     }
 
     #[test]
-    fn adjust_handles_single_non_nan_element() {
+    fn adjust_leaves_single_element_unchanged_for_non_bky_methods() {
         for &method in Method::ALL {
+            if matches!(method, Method::TwoStageBKY) {
+                continue;
+            }
             let mut single = [0.05_f64];
             method.adjust(&mut single).expect("single");
+            assert_eq!(single[0].to_bits(), 0.05_f64.to_bits(), "{method}");
+        }
+    }
 
+    #[test]
+    fn adjust_scales_single_element_for_two_stage_bky() {
+        let mut single = [0.05_f64];
+        Method::TwoStageBKY.adjust(&mut single).expect("single");
+        assert!((single[0] - 1.0 / 19.0).abs() <= 1e-15);
+    }
+
+    #[test]
+    fn adjust_preserves_surrounding_nans_around_single_element() {
+        for &method in Method::ALL {
             let mut surrounded_by_nan = [f64::NAN, 0.25, f64::NAN];
             method
                 .adjust(&mut surrounded_by_nan)
                 .expect("single valid with NaNs");
             assert!(surrounded_by_nan[0].is_nan());
             assert!(surrounded_by_nan[2].is_nan());
-
-            if matches!(method, Method::TwoStageBKY) {
-                assert!((single[0] - 1.0 / 19.0).abs() <= 1e-15, "{method}");
-                assert!(
-                    (surrounded_by_nan[1] - 1.0 / 3.0).abs() <= 1e-15,
-                    "{method}"
-                );
+            let expected = if matches!(method, Method::TwoStageBKY) {
+                1.0 / 3.0
             } else {
-                assert_eq!(single[0].to_bits(), 0.05_f64.to_bits(), "{method}");
-                assert_eq!(
-                    surrounded_by_nan[1].to_bits(),
-                    0.25_f64.to_bits(),
-                    "{method}"
-                );
-            }
+                0.25
+            };
+            assert!((surrounded_by_nan[1] - expected).abs() <= 1e-15, "{method}");
         }
     }
 
@@ -1024,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn adjust_rejects_invalid_count_atomically() {
+    fn adjust_rejects_count_smaller_than_non_nan_count_atomically() {
         let mut buf = [0.01, f64::NAN, 0.04, 0.2];
         for &method in Method::ALL {
             assert_eq!(
@@ -1035,8 +1042,13 @@ mod tests {
             assert!(buf[1].is_nan());
             assert_eq!(buf[2].to_bits(), 0.04_f64.to_bits());
             assert_eq!(buf[3].to_bits(), 0.2_f64.to_bits());
+        }
+    }
 
-            let mut single = [0.5_f64];
+    #[test]
+    fn adjust_rejects_zero_count_for_non_empty_slice_atomically() {
+        let mut single = [0.5_f64];
+        for &method in Method::ALL {
             assert_eq!(
                 method.adjust_with_n(&mut single, 0),
                 Err(Error::InvalidCount { n: 0, min_n: 1 })
