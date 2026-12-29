@@ -191,3 +191,77 @@ def test_empty_and_all_nan_inputs():
 
     nans = Method.Hommel.adjust([np.nan, np.nan])
     assert np.all(np.isnan(nans))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_method_adjust_copy_fortran_contiguous_2d(dtype):
+    c_raw = np.array([[0.01, 0.02, 0.03], [0.04, 0.05, 0.06]], dtype=dtype)
+    f_raw = np.asfortranarray(c_raw)
+    assert f_raw.flags.f_contiguous
+    assert not f_raw.flags.c_contiguous
+
+    got = Method.Bonferroni.adjust(f_raw)
+    expected = Method.Bonferroni.adjust(c_raw)
+
+    assert got.dtype == dtype
+    assert got.shape == f_raw.shape
+    assert got.flags.f_contiguous
+    np.testing.assert_array_equal(got, expected)
+    assert np.isclose(got[0, 1], dtype(0.12))
+    assert np.isclose(got[1, 0], dtype(0.24))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_method_adjust_copy_transposed_strided_and_3d_fortran(dtype):
+    c_2d = np.array(
+        [[0.001, 0.02, 0.15, 0.4], [0.005, 0.03, 0.25, 0.8]],
+        dtype=dtype,
+    )
+    f_2d = np.asfortranarray(c_2d)
+    c_3d = np.linspace(0.01, 0.24, 24, dtype=dtype).reshape(2, 3, 4)
+
+    views = [
+        c_2d.T,
+        f_2d[:, ::2],
+        f_2d[::2, :],
+        c_2d[::-1, ::-1],
+        np.asfortranarray(c_3d),
+        c_3d.transpose(1, 0, 2),
+    ]
+    for view in views:
+        got = Method.BH.adjust(view)
+        expected = Method.BH.adjust(np.ascontiguousarray(view))
+        assert got.dtype == dtype
+        assert got.shape == view.shape
+        np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_method_adjust_inplace_fortran_and_transposed(dtype):
+    c_raw = np.array([[0.01, 0.02, 0.03], [0.04, 0.05, 0.06]], dtype=dtype)
+    expected = Method.Bonferroni.adjust(c_raw)
+
+    f_arr = np.asfortranarray(c_raw)
+    ret = Method.Bonferroni.adjust(f_arr, inplace=True)
+    assert ret is f_arr
+    assert f_arr.flags.f_contiguous
+    np.testing.assert_array_equal(f_arr, expected)
+
+    backing = c_raw.copy()
+    transposed = backing.T
+    ret_t = Method.Bonferroni.adjust(transposed, inplace=True)
+    assert ret_t is transposed
+    np.testing.assert_array_equal(transposed, expected.T)
+
+
+def test_method_adjust_copy_0d_and_empty_fortran():
+    scalar = np.array(0.05, dtype=np.float64)
+    got_scalar = Method.Bonferroni.adjust(scalar)
+    assert got_scalar.shape == ()
+    assert got_scalar.dtype == np.float64
+    assert got_scalar.item() == 0.05
+
+    empty_f = np.empty((2, 0, 3), dtype=np.float64, order="F")
+    got_empty = Method.BH.adjust(empty_f)
+    assert got_empty.shape == (2, 0, 3)
+    assert got_empty.dtype == np.float64

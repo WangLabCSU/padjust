@@ -4,7 +4,7 @@ mod error;
 
 use core::str::FromStr;
 
-use numpy::{PyArray1, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods, npyffi::NPY_ORDER};
 use padjust::{Float, Method, Pi0 as CorePi0};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyString, PyTuple};
@@ -287,18 +287,25 @@ where
     T: Float + numpy::Element,
 {
     let shape = arr.shape().to_vec();
-    let mut data = {
+    let (mut data, order) = {
         let ro = arr.try_readonly()?;
-        if let Ok(slice) = ro.as_slice() {
-            slice.to_vec()
-        } else {
-            ro.as_array().iter().copied().collect()
+        match (
+            arr.is_c_contiguous(),
+            arr.is_fortran_contiguous(),
+            ro.as_slice(),
+        ) {
+            (true, _, Ok(slice)) => (slice.to_vec(), NPY_ORDER::NPY_CORDER),
+            (false, true, Ok(slice)) => (slice.to_vec(), NPY_ORDER::NPY_FORTRANORDER),
+            _ => (
+                ro.as_array().iter().copied().collect(),
+                NPY_ORDER::NPY_CORDER,
+            ),
         }
     };
 
     py.detach(|| run_slice(method, &mut data, n))?;
 
-    Ok(PyArray1::from_vec(py, data).reshape(shape)?)
+    Ok(PyArray1::from_vec(py, data).reshape_with_order(shape, order)?)
 }
 
 fn adjust_with_method<'py>(
