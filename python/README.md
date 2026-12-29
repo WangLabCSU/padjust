@@ -1,5 +1,15 @@
 # padjust (Python)
 
+<!-- badges: start -->
+[![Python Package](https://github.com/Yunuuuu/padjust/actions/workflows/python.yml/badge.svg)](https://github.com/Yunuuuu/padjust/actions/workflows/python.yml)
+[![PyPI version](https://img.shields.io/pypi/v/padjust.svg)](https://pypi.org/project/padjust/)
+[![Python versions](https://img.shields.io/pypi/pyversions/padjust.svg)](https://pypi.org/project/padjust/)
+[![crates.io](https://img.shields.io/crates/v/padjust.svg)](https://crates.io/crates/padjust)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Project Status: Active – The project has reached a stable, usable state and is being actively developed.](https://www.repostatus.org/badges/latest/active.svg)](https://www.repostatus.org/#active)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/Yunuuuu/padjust)
+<!-- badges: end -->
+
 Python bindings for [`padjust`](https://crates.io/crates/padjust) — fast,
 correctly rounded IEEE 754 multiple-testing p-value adjustment for both
 `float64` and `float32`, mirroring the Rust `Method` / `Pi0` API.

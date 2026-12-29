@@ -1,5 +1,13 @@
 # padjust (R)
 
+<!-- badges: start -->
+[![R-CMD-check](https://github.com/Yunuuuu/padjust/actions/workflows/r.yml/badge.svg)](https://github.com/Yunuuuu/padjust/actions/workflows/r.yml)
+[![R-universe](https://yunuuuu.r-universe.dev/padjust/badges/version)](https://yunuuuu.r-universe.dev/padjust)
+[![crates.io](https://img.shields.io/crates/v/padjust.svg)](https://crates.io/crates/padjust)
+[![Project Status: Active – The project has reached a stable, usable state and is being actively developed.](https://www.repostatus.org/badges/latest/active.svg)](https://www.repostatus.org/#active)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/Yunuuuu/padjust)
+<!-- badges: end -->
+
 R bindings for [`padjust`](https://crates.io/crates/padjust) — fast,
 correctly rounded IEEE 754 multiple-testing p-value adjustment powered by Rust.
 
