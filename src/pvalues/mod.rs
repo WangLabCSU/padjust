@@ -134,19 +134,19 @@ impl<'a, T: Float> PValues<'a, T> {
         }
     }
 
-    /// Applies `non_nan` to dense slices or iterator slots, and `maybe_nan` to
+    /// Applies `dense` to dense slices or iterator slots, and `sparse` to
     /// slices containing `NaN`s so callers can keep `NaN` handling branchless.
     ///
     /// Skips invoking either closure when there are no finite p-values.
     #[inline]
-    pub(crate) fn with_unsorted(self, non_nan: impl FnMut(&mut T), maybe_nan: impl FnMut(&mut T)) {
+    pub(crate) fn with_unsorted(self, dense: impl FnMut(&mut T), sparse: impl FnMut(&mut T)) {
         if self.is_empty() {
             return;
         }
         match self.into_storage() {
-            Storage::DenseSlice(p) => p.iter_mut().for_each(non_nan),
-            Storage::SparseSlice(p) => p.iter_mut().for_each(maybe_nan),
-            Storage::Slots(slots) => slots.into_iter().for_each(non_nan),
+            Storage::DenseSlice(p) => p.iter_mut().for_each(dense),
+            Storage::SparseSlice(p) => p.iter_mut().for_each(sparse),
+            Storage::Slots(slots) => slots.into_iter().for_each(dense),
         }
     }
 }
@@ -334,25 +334,25 @@ mod tests {
     }
 
     #[test]
-    fn with_unsorted_runs_non_nan_closure_on_dense_slice() {
+    fn with_unsorted_runs_dense_closure_on_dense_slice() {
         let mut dense = [0.1_f64, 0.25];
         PValues::try_from_slice(&mut dense, None)
             .expect("valid")
             .with_unsorted(
                 |x| *x *= 2.0,
-                |_| panic!("dense slice should not invoke maybe_nan"),
+                |_| panic!("dense slice should not invoke sparse"),
             );
         assert_eq!(dense.map(f64::to_bits), [0.2_f64, 0.5].map(f64::to_bits));
     }
 
     #[test]
-    fn with_unsorted_runs_maybe_nan_closure_on_sparse_slice() {
+    fn with_unsorted_runs_sparse_closure_on_sparse_slice() {
         let nan = f64::from_bits(0x7ff8_0000_0000_0042);
         let mut sparse = [0.1_f64, nan, 0.25];
         PValues::try_from_slice(&mut sparse, None)
             .expect("valid")
             .with_unsorted(
-                |_| panic!("sparse slice should not invoke non_nan"),
+                |_| panic!("sparse slice should not invoke dense"),
                 |x| {
                     if !x.is_nan() {
                         *x *= 2.0;
@@ -366,14 +366,14 @@ mod tests {
     }
 
     #[test]
-    fn with_unsorted_runs_non_nan_closure_on_iterator_slots() {
+    fn with_unsorted_runs_dense_closure_on_iterator_slots() {
         let nan = f64::from_bits(0x7ff8_0000_0000_0042);
         let mut values = [0.25_f64, nan, 0.1];
         PValues::try_from_iter(values.iter_mut(), None)
             .expect("valid")
             .with_unsorted(
                 |x| *x *= 2.0,
-                |_| panic!("iterator slots should not invoke maybe_nan"),
+                |_| panic!("iterator slots should not invoke sparse"),
             );
         assert_eq!(
             values.map(f64::to_bits),
@@ -384,13 +384,13 @@ mod tests {
     #[test]
     fn with_unsorted_skips_closures_when_no_finite_values_exist() {
         let mut values = [f64::NAN, f64::NAN];
-        let mut non_nan_called = false;
-        let mut maybe_nan_called = false;
+        let mut dense_called = false;
+        let mut sparse_called = false;
         PValues::try_from_slice(&mut values, None)
             .expect("valid")
-            .with_unsorted(|_| non_nan_called = true, |_| maybe_nan_called = true);
-        assert!(!non_nan_called);
-        assert!(!maybe_nan_called);
+            .with_unsorted(|_| dense_called = true, |_| sparse_called = true);
+        assert!(!dense_called);
+        assert!(!sparse_called);
     }
 
     #[test]
