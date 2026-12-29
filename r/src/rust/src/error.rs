@@ -5,7 +5,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub(crate) enum Error {
     #[error(transparent)]
-    Core(#[from] padjust_core::Error),
+    Core(#[from] padjust::Error),
 
     #[error("`{arg}` must be NULL or a single non-negative whole number")]
     InvalidUsize { arg: &'static str },

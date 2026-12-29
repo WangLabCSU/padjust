@@ -8,12 +8,12 @@ license = "MIT"
 publish = false
 
 [lib]
-name = "padjust"
+name = "_padjust"
 crate-type = ["staticlib"]
 
 [dependencies]
 extendr-api = { version = "0.8", default-features = false, features = ["result_list"] }
-padjust_core = { package = "padjust", version = "0.2", features = ["std"] }
+padjust = { version = "0.2", features = ["std"] }
 thiserror = { version = "2", default-features = false }
 
 [profile.release]

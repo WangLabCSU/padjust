@@ -4,7 +4,7 @@ use extendr_api::scalar::{Rint, Scalar};
 use extendr_api::{
     CanBeNA, Length, Rinternals, Robj, Rtype, Types, extendr, extendr_module, rtype_to_sxp,
 };
-use padjust_core::{Method, Pi0};
+use padjust::{Method, Pi0};
 
 use crate::error::Error;
 
@@ -182,7 +182,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                Error::Core(padjust_core::Error::InvalidPValue { index: 1, .. })
+                Error::Core(padjust::Error::InvalidPValue { index: 1, .. })
             ),
             "unexpected error: {err}"
         );
