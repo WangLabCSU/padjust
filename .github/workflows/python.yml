@@ -1,3 +1,4 @@
+# Aligned with PyO3/maturin-action wheel/sdist checks and multi-version pytest matrix
 name: Python Package
 
 on:
@@ -23,13 +24,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: Python Package (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,11 +37,60 @@ jobs:
         with:
           workspaces: python
       - working-directory: python
-        run: uv sync --locked
-      - if: matrix.os == 'ubuntu-latest'
-        working-directory: python
         run: |
+          uv sync --locked --no-install-project
           cargo fmt -- --check
-          uv run cargo clippy --all-targets -- -D warnings
-      - working-directory: python
-        run: uv run pytest -v
+          uv run --no-sync cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: ${{ matrix.config.os }} (Python ${{ matrix.config.python }})
+    runs-on: ${{ matrix.config.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - {os: macos-latest,   python: '3.13'}
+          - {os: windows-latest, python: '3.13'}
+          - {os: ubuntu-latest,  python: '3.9'}
+          - {os: ubuntu-latest,  python: '3.10'}
+          - {os: ubuntu-latest,  python: '3.11'}
+          - {os: ubuntu-latest,  python: '3.12'}
+          - {os: ubuntu-latest,  python: '3.13'}
+          - {os: ubuntu-latest,  python: '3.14'}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python
+          shared-key: "py-${{ matrix.config.python }}"
+      - shell: bash
+        run: |
+          uv sync --project python --locked --no-install-project --python "${{ matrix.config.python }}"
+          uv run --project python --no-sync maturin build --manifest-path python/Cargo.toml --release --out python/dist
+          uv pip install --python python/.venv --reinstall --no-deps python/dist/*.whl
+          uv run --project python --no-sync pytest --import-mode=importlib -v python/tests
+
+  wheels:
+    name: Manylinux wheel & sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Build manylinux wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: python
+          target: x86_64
+          args: --release --out dist --find-interpreter
+          manylinux: auto
+          sccache: true
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: python
+          command: sdist
+          args: --out dist
