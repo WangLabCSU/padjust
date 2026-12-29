@@ -359,8 +359,8 @@ fn py_padjust<'py>(
     Ok(adjust_with_method(py, pvalues, resolved, n, inplace)?)
 }
 
-#[pymodule]
-fn _padjust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pymodule(name = "_padjust")]
+fn padjust_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPi0>()?;
     m.add_class::<PyMethod>()?;
     m.add_function(wrap_pyfunction!(py_padjust, m)?)?;
