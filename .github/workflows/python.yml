@@ -192,7 +192,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          uv venv .venv --python "$(which python)"
+          uv venv .venv --python "${pythonLocation}/python.exe"
           source .venv/Scripts/activate
           uv pip install padjust --no-index --no-deps --find-links dist --reinstall
           uv pip install "numpy>=1.21" pytest
