@@ -151,6 +151,50 @@ fn bootstrap(p: &[BigRational]) -> BigRational {
         .min(BigRational::one())
 }
 
+const SMOOTHER_WEIGHTS: [f64; 19] = [
+    -2.482_571_588_885_845_3e-3,
+    -6.518_909_506_574_094e-3,
+    -1.052_686_823_094_284_5e-2,
+    -1.442_952_517_081_677e-2,
+    -1.806_634_217_961_626_5e-2,
+    -2.116_232_731_291_522_3e-2,
+    -2.329_946_314_850_242e-2,
+    -2.389_262_740_788_105e-2,
+    -2.217_336_361_473_099e-2,
+    -1.718_617_867_653_9e-2,
+    -7.803_486_357_818_212e-3,
+    7.233_220_941_485_174e-3,
+    2.923_705_518_125_923_5e-2,
+    5.945_435_836_702_709_5e-2,
+    9.888_798_411_117_194e-2,
+    1.480_555_524_115_715_3e-1,
+    2.066_750_195_280_718_5e-1,
+    2.732_738_571_700_622_5e-1,
+    3.447_246_154_841_129e-1,
+];
+
+fn smoother(p: &[BigRational]) -> BigRational {
+    if p.last().expect("nonempty") < &exact(0.95) {
+        return BigRational::one();
+    }
+    let n = count(p.len());
+    let mut pi0 = BigRational::zero();
+    for (j, &weight) in SMOOTHER_WEIGHTS.iter().enumerate() {
+        let lambda = if j < 18 {
+            exact(0.05 + f64::from(u8::try_from(j).expect("j < 18")) * 0.05)
+        } else {
+            exact(0.95)
+        };
+        let w = count(p.iter().filter(|&x| x >= &lambda).count());
+        pi0 += exact(weight) * w / (&n * (BigRational::one() - lambda));
+    }
+    if pi0 <= BigRational::zero() || pi0 >= BigRational::one() {
+        BigRational::one()
+    } else {
+        pi0
+    }
+}
+
 /// Evaluates every supported method configuration in exact rational arithmetic
 /// on sorted ascending inputs padded to `n` with `1.0`, invoking `check` with
 /// each `(method, sorted_exact_outputs)`.
@@ -224,10 +268,5 @@ pub(crate) fn for_each_exact_reference(
         check(Method::QValue(Pi0::lambda(lambda).unwrap()), &scaled(pi));
     }
     check(Method::QValue(Pi0::bootstrap()), &scaled(bootstrap(&p)));
-    // With no p >= 0.95 the smoother falls back to BH. Otherwise the
-    // positive and negative sums of weight/(1-lambda) exceed 12.44 and
-    // -0.263, respectively, so at least n/9 high values force pi0 >= 1.
-    let high = p.iter().filter(|&x| x >= &exact(0.95)).count();
-    assert!(high == 0 || high * 9 >= n);
-    check(Method::QValue(Pi0::smoother()), &bh);
+    check(Method::QValue(Pi0::smoother()), &scaled(smoother(&p)));
 }

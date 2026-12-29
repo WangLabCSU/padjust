@@ -173,7 +173,7 @@ impl<'a, T: Float> Sortable<'a, T> {
         })
     }
 
-    /// Validates and collects non-`NaN` iterator slots while detecting monotonic order.
+    /// Validates and collects non-`NaN` iterator slots, then detects their monotonic order.
     #[inline]
     pub(crate) fn try_from_iter<I>(iter: I, explicit_n: Option<usize>) -> Result<Self, Error>
     where

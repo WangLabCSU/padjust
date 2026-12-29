@@ -234,6 +234,41 @@ fn random_families() {
 }
 
 #[test]
+fn random_non_degenerate_smoother_families() {
+    let mut runner = common::seeded_runner();
+    let rng = runner.rng();
+    for _ in 0..16 {
+        let n = rng.random_range(22..=28);
+        let mut input: Vec<f32> = (0..n - 1)
+            .map(|i| {
+                if i % 2 == 0 {
+                    rng.random_range(0.0_f32..0.05_f32)
+                } else {
+                    rng.random_range(0.05_f32..0.80_f32)
+                }
+            })
+            .collect();
+        // `0.95_f32` widens to `0.949999988079071_f64 < 0.95_f64`, so start at
+        // the smallest `f32` strictly above `0.95_f64`. With `n >= 22`, one
+        // value in `[lower, 1.0]`, and at most half the rest in `[0.05, 0.80)`,
+        // the smoother pi0 is provably bounded in `(0.10, 0.92)`.
+        let lower = f32::from_bits(0.95_f32.to_bits() + 1);
+        input.push(rng.random_range(lower..=1.0_f32));
+
+        let mut bh = input.clone();
+        let mut sm = input.clone();
+        Method::BH.adjust(&mut bh).unwrap();
+        Method::QValue(Pi0::smoother()).adjust(&mut sm).unwrap();
+        assert!(
+            sm[n - 1] < bh[n - 1],
+            "expected non-degenerate smoother pi0 < 1 for input={input:?}"
+        );
+
+        check_exact_f32_family(&input, n);
+    }
+}
+
+#[test]
 fn rounding_boundaries() {
     check_batches([WIDTH, (1.0 / N as f32).to_bits(), 0.5_f32.to_bits(), END]);
 }

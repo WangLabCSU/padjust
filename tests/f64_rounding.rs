@@ -50,6 +50,38 @@ fn random_families() {
 }
 
 #[test]
+fn random_non_degenerate_smoother_families() {
+    let mut runner = common::seeded_runner();
+    let rng = runner.rng();
+    for _ in 0..16 {
+        let n = rng.random_range(22..=28);
+        let mut input: Vec<f64> = (0..n - 1)
+            .map(|i| {
+                if i % 2 == 0 {
+                    rng.random_range(0.0..0.05)
+                } else {
+                    rng.random_range(0.05..0.80)
+                }
+            })
+            .collect();
+        // With `n >= 22`, one value in `[0.95, 1.0]`, and at most half the rest
+        // in `[0.05, 0.80)`, the smoother pi0 is provably bounded in `(0.10, 0.92)`.
+        input.push(rng.random_range(0.95..=1.0));
+
+        let mut bh = input.clone();
+        let mut sm = input.clone();
+        Method::BH.adjust(&mut bh).unwrap();
+        Method::QValue(Pi0::smoother()).adjust(&mut sm).unwrap();
+        assert!(
+            sm[n - 1] < bh[n - 1],
+            "expected non-degenerate smoother pi0 < 1 for input={input:?}"
+        );
+
+        check_family(&input, n);
+    }
+}
+
+#[test]
 fn rounding_boundaries() {
     check_family(&[0.001, 0.01, 0.04, 0.2, 0.96], 8);
     check_family(
