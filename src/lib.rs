@@ -908,7 +908,7 @@ mod tests {
     fn adjust_scales_single_element_for_two_stage_bky() {
         let mut single = [0.05_f64];
         Method::TwoStageBKY.adjust(&mut single).expect("single");
-        assert!((single[0] - 1.0 / 19.0).abs() <= 1e-15);
+        assert_eq!(single[0].to_bits(), 0.052_631_578_947_368_425_f64.to_bits());
     }
 
     #[test]
@@ -921,11 +921,15 @@ mod tests {
             assert!(surrounded_by_nan[0].is_nan());
             assert!(surrounded_by_nan[2].is_nan());
             let expected = if matches!(method, Method::TwoStageBKY) {
-                1.0 / 3.0
+                1.0_f64 / 3.0
             } else {
-                0.25
+                0.25_f64
             };
-            assert!((surrounded_by_nan[1] - expected).abs() <= 1e-15, "{method}");
+            assert_eq!(
+                surrounded_by_nan[1].to_bits(),
+                expected.to_bits(),
+                "{method}"
+            );
         }
     }
 
