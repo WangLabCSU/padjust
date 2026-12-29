@@ -50,7 +50,6 @@
 //!   Storey, Taylor, & Siegmund, 2004)
 //! - [`Method::TwoStageBH`] / [`Method::TwoStageBKY`] — two-stage adaptive FDR
 //!   procedures (Benjamini, Krieger, & Yekutieli, 2006)
-//! - [`Method::None`] — pass-through (no adjustment)
 //!
 //! # Examples
 //!
@@ -359,8 +358,6 @@ pub enum Method {
     /// [Šidák, 1967](https://doi.org/10.1080/01621459.1967.10482935))
     /// controlling the FWER under independence or non-negative dependence.
     HolmSidak,
-    /// Pass-through; leaves the input p-values unchanged.
-    None,
 }
 
 impl Method {
@@ -386,7 +383,6 @@ impl Method {
         Self::QValue(Pi0::bootstrap()),
         Self::TwoStageBH,
         Self::TwoStageBKY,
-        Self::None,
     ];
 
     /// Returns the canonical name for this method.
@@ -417,7 +413,6 @@ impl Method {
             Self::Hommel => "hommel",
             Self::TwoStageBKY => "tsbky",
             Self::TwoStageBH => "tsbh",
-            Self::None => "none",
         }
     }
 
@@ -485,10 +480,6 @@ impl Method {
     #[inline]
     fn dispatch_slice<T: Float>(self, p: &mut [T], explicit_n: Option<usize>) -> Result<(), Error> {
         match self {
-            Self::None => {
-                PValues::check_slice(p, explicit_n)?;
-                Ok(())
-            }
             Self::Bonferroni => {
                 algorithms::bonferroni(PValues::try_from_slice(p, explicit_n)?);
                 Ok(())
@@ -580,10 +571,6 @@ impl Method {
         I: Iterator<Item = &'a mut T>,
     {
         match self {
-            Self::None => {
-                PValues::check_iter(iter, explicit_n)?;
-                Ok(())
-            }
             Self::Bonferroni => {
                 algorithms::bonferroni(PValues::try_from_iter(iter, explicit_n)?);
                 Ok(())
@@ -611,7 +598,7 @@ impl Method {
             Self::Hommel => algorithms::hommel(sortable),
             Self::TwoStageBH => algorithms::two_stage_bh(sortable),
             Self::TwoStageBKY => algorithms::two_stage_bky(sortable),
-            Self::None | Self::Bonferroni | Self::Sidak => {
+            Self::Bonferroni | Self::Sidak => {
                 unreachable!("non-ranking methods are handled before ordering")
             }
         }
@@ -633,7 +620,7 @@ impl FromStr for Method {
     ///
     /// Accepts canonical names (`"holm"`, `"hochberg"`, `"hommel"`,
     /// `"bonferroni"`, `"BH"`, `"BY"`, `"fdr"`, `"qvalue"`, `"tsbh"`,
-    /// `"tsbky"`, `"sidak"`, `"holm-sidak"`, `"none"`) as well as R /
+    /// `"tsbky"`, `"sidak"`, `"holm-sidak"`) as well as R /
     /// `statsmodels` aliases (`"simes-hochberg"`, `"fdr_bh"`, `"fdr_by"`,
     /// `"fdr_tsbh"`, `"fdr_tsbky"`, `"fdr_twostage"`, `"benjamini-hochberg"`,
     /// `"benjamini-yekutieli"`, `"storey"`, `"q-value"`, `"holm_sidak"`).
@@ -699,8 +686,6 @@ impl FromStr for Method {
             || s.eq_ignore_ascii_case("two_stage_bh")
         {
             Ok(Self::TwoStageBH)
-        } else if s.eq_ignore_ascii_case("none") {
-            Ok(Self::None)
         } else {
             Err(Error::ParseMethod {
                 input: s.to_owned(),
@@ -765,7 +750,7 @@ mod tests {
 
     #[test]
     fn canonical_method_names_roundtrip_through_display_and_parse() {
-        assert_eq!(Method::ALL.len(), 12);
+        assert_eq!(Method::ALL.len(), 11);
         for &method in Method::ALL {
             let s = method.to_string();
             assert_eq!(s, method.as_str());
@@ -810,8 +795,6 @@ mod tests {
             ("SIDAK", Method::Sidak),
             ("holm-sidak", Method::HolmSidak),
             ("Holm_Sidak", Method::HolmSidak),
-            ("none", Method::None),
-            ("NONE", Method::None),
         ];
 
         for &(input, expected) in parse_cases {
@@ -821,7 +804,7 @@ mod tests {
 
     #[test]
     fn method_from_str_rejects_unknown_names() {
-        for bad in ["", " ", " BH ", "unknown"] {
+        for bad in ["", " ", " BH ", "none", "unknown"] {
             assert_eq!(
                 bad.parse::<Method>(),
                 Err(Error::ParseMethod {
@@ -849,7 +832,6 @@ mod tests {
                 0.142_708_333_333_333_33,
             ],
         ),
-        (Method::None, UNSORTED),
     ];
 
     #[test]

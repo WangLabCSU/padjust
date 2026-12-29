@@ -155,21 +155,6 @@ pub(super) fn slots_order<T: Float>(slots: &[&mut T]) -> Order {
     }
 }
 
-pub(super) fn validate_iter<T: Float, I: Iterator<Item = T>>(iter: I) -> Result<usize, Error> {
-    let mut n_non_nan = 0_usize;
-    for (index, value) in iter.enumerate() {
-        let ge = value >= T::ZERO;
-        let le = value <= T::ONE;
-        // Ordered comparisons return `false` for `NaN`, so `ge ^ le` flags only
-        // out-of-range values while `ge && le` counts valid non-`NaN`s branchlessly.
-        if ge ^ le {
-            return Err(invalid_pvalue(index, value.into()));
-        }
-        n_non_nan += usize::from(ge && le);
-    }
-    Ok(n_non_nan)
-}
-
 pub(super) fn collect_iter<'a, T, I>(mut iter: I) -> Result<Vec<&'a mut T>, Error>
 where
     T: Float + 'a,
@@ -333,24 +318,6 @@ mod tests {
         let mut values = [0.2_f64, 0.5, 0.1];
         let slots: Vec<&mut f64> = values.iter_mut().collect();
         assert_eq!(slots_order(&slots), Order::Unsorted);
-    }
-
-    #[test]
-    fn validate_iter_counts_finite_values_and_skips_nans() {
-        let values = [-0.0_f64, f64::NAN, 0.25, 1.0, f64::NAN];
-        assert_eq!(validate_iter(values.into_iter()), Ok(3));
-    }
-
-    #[test]
-    fn validate_iter_rejects_out_of_range_value_with_index() {
-        let values = [0.1_f64, f64::NAN, -0.25, 0.5];
-        assert_eq!(
-            validate_iter(values.into_iter()),
-            Err(Error::InvalidPValue {
-                index: 2,
-                value: -0.25,
-            })
-        );
     }
 
     #[test]

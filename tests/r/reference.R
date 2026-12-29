@@ -21,7 +21,7 @@ for (case in cases) {
   padded <- c(observed, rep(1, case$n - length(observed)))
   refs <- list()
 
-  for (method in c("bonferroni", "holm", "hochberg", "hommel", "BH", "BY", "none")) {
+  for (method in c("bonferroni", "holm", "hochberg", "hommel", "BH", "BY")) {
     refs[[method]] <- stats::p.adjust(observed, method, n = case$n)
   }
 

@@ -206,7 +206,6 @@ pub(crate) fn for_each_exact_reference(
     let mut p: Vec<BigRational> = sorted_input.iter().map(|&x| exact(x)).collect();
     p.resize(n, BigRational::one());
 
-    check(Method::None, &p);
     let map = |f: &dyn Fn(&BigRational, usize) -> BigRational| {
         p.iter()
             .enumerate()

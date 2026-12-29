@@ -8,8 +8,7 @@ use alloc::vec::Vec;
 use crate::Error;
 
 use self::validate::{
-    Order, check_slice_with_order, collect_iter, resolve_n, slots_order, validate_iter,
-    validate_slice,
+    Order, check_slice_with_order, collect_iter, resolve_n, slots_order, validate_slice,
 };
 
 pub use self::float::Float;
@@ -52,19 +51,8 @@ enum RawStorage<'a, T> {
 impl<'a, T: Float> PValues<'a, T> {
     /// Validates a read-only slice and `explicit_n` without allocating, returning `(m, n)`.
     #[inline]
-    pub(crate) fn check_slice(p: &[T], explicit_n: Option<usize>) -> Result<(usize, usize), Error> {
+    fn check_slice(p: &[T], explicit_n: Option<usize>) -> Result<(usize, usize), Error> {
         let m = validate_slice(p)?;
-        let n = resolve_n(explicit_n, m)?;
-        Ok((m, n))
-    }
-
-    /// Validates an iterator and `explicit_n` without collecting elements, returning `(m, n)`.
-    #[inline]
-    pub(crate) fn check_iter<I>(iter: I, explicit_n: Option<usize>) -> Result<(usize, usize), Error>
-    where
-        I: Iterator<Item = &'a mut T>,
-    {
-        let m = validate_iter(iter.map(|slot| *slot))?;
         let n = resolve_n(explicit_n, m)?;
         Ok((m, n))
     }
@@ -257,21 +245,6 @@ mod tests {
             PValues::check_slice(&[0.25_f64, f64::NAN, 0.5], Some(5)),
             Ok((2, 5))
         );
-    }
-
-    #[test]
-    fn check_iter_preserves_signed_zero_and_nan_payloads() {
-        let mut p = [
-            0.0_f64,
-            -0.0,
-            f64::from_bits(0x7ff8_0000_0000_1234),
-            0.25,
-            1.0,
-        ];
-        let orig = p.map(f64::to_bits);
-
-        assert_eq!(PValues::check_iter(p.iter_mut(), None), Ok((4, 4)));
-        assert_eq!(p.map(f64::to_bits), orig);
     }
 
     #[test]

@@ -95,10 +95,10 @@ fn live_differential_parity_with_r() {
         checked_cases += 1;
     }
 
-    // Seven stats methods, two Sidak methods, two fixed qvalue settings and six
+    // Six stats methods, two Sidak methods, two fixed qvalue settings and six
     // two-stage decisions per input. Seven inputs also support both qvalue grid
     // estimators.
-    let per_case = 7 + 2 + 2 + 6;
+    let per_case = 6 + 2 + 2 + 6;
     assert_eq!(
         checked_cases,
         12 * per_case + 7 * 2,

@@ -13,7 +13,7 @@ and Python (`statsmodels`, `py-qvalue`).
 
 All methods work in place on slices or iterators of mutable references,
 leaving `NaN` values untouched and excluded from the default `n`. On slices,
-`Bonferroni`, `Sidak`, and `None` need no heap allocation on the fast path.
+`Bonferroni` and `Sidak` need no heap allocation on the fast path.
 
 ## `no_std`
 
@@ -39,7 +39,6 @@ on these platforms when the target does not already guarantee it.
 | `Method::QValue(Pi0)`        | FDR      | *O*(*n*) (worst *O*(*n* log *n*)) |
 | `Method::TwoStageBH`         | FDR      | *O*(*n*) (worst *O*(*n* log *n*)) |
 | `Method::TwoStageBKY`        | FDR      | *O*(*n*) (worst *O*(*n* log *n*)) |
-| `Method::None`               | —        | *O*(*n*)                          |
 
 ## Precision
 

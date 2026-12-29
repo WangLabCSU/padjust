@@ -106,7 +106,6 @@ fn check_family(input: &[f32], output: &mut [f32], h: f64) {
     let first = input[0];
     let last = input[N - 1];
     let max_p = f64::from(last);
-    check(Method::None, input, output, |_, p| p);
     check(Method::Bonferroni, input, output, |_, p| {
         (p * N as f32).min(1.0)
     });
