@@ -56,7 +56,7 @@ padjust <- function(p, method = NULL, n = NULL,
   method <- match.arg(method, PADJUST_METHODS)
   nm <- names(p)
   if (!is.double(p)) {
-    if (is.null(p) || is.integer(p) || is.logical(p)) {
+    if (!is.factor(p) && (is.null(p) || is.integer(p) || is.logical(p))) {
       p <- as.double(p)
     } else {
       stop("`p` must be a numeric vector", call. = FALSE)

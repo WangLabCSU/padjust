@@ -115,4 +115,8 @@ test_that("padjust rejects invalid arguments cleanly", {
   expect_error(padjust(c(0.01), "qvalue", pi0 = 0), "q-value pi0")
   expect_error(padjust(c(0.01), "qvalue", lambda = 1), "q-value lambda")
   expect_error(padjust("not numeric", "BH"), "numeric vector")
+  expect_error(padjust(factor("0.5"), "BH"), "numeric vector")
+  expect_error(padjust(c(0.01), "BH", n = factor("100")), "non-negative whole number")
+  expect_error(padjust(c(0.01), "qvalue", pi0 = factor("0.5")), "bootstrap")
+  expect_error(padjust(c(0.01), "qvalue", lambda = factor("0.5")), "numeric value")
 })

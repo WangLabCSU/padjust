@@ -28,7 +28,7 @@ extern int padjust_r_adjust(
 );
 
 static int extract_scalar_numeric(SEXP x, double *out) {
-    if (Rf_xlength(x) != 1) {
+    if (Rf_xlength(x) != 1 || Rf_isFactor(x)) {
         return 0;
     }
     if (TYPEOF(x) == REALSXP) {
@@ -91,7 +91,7 @@ static SEXP c_padjust(
     uint8_t has_n = 0;
     size_t n_val = 0;
     if (n_sexp != R_NilValue) {
-        if (Rf_xlength(n_sexp) != 1) {
+        if (Rf_xlength(n_sexp) != 1 || Rf_isFactor(n_sexp)) {
             Rf_error("`n` must be NULL or a single non-negative whole number");
         }
         if (TYPEOF(n_sexp) == INTSXP) {
