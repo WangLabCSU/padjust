@@ -252,6 +252,16 @@ where
     Ok(())
 }
 
+fn supports_buffer(obj: &Bound<'_, PyAny>) -> bool {
+    // PyPy exposes PyObject_CheckBuffer only as a macro. Check the same slots
+    // without invoking the exporter or requiring PyType_GetSlot on Python 3.9.
+    // SAFETY: obj keeps its type and any non-null buffer table alive.
+    unsafe {
+        let buffer = (*obj.get_type_ptr()).tp_as_buffer;
+        !buffer.is_null() && (*buffer).bf_getbuffer.is_some()
+    }
+}
+
 fn reject_masked_input(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
@@ -280,8 +290,7 @@ fn reject_masked_input(
     }
     // Typed C buffers (e.g. `array.array`, NumPy scalars, numeric `memoryview`)
     // cannot hold `MaskedArray` objects; skip O(n) Python iteration.
-    // SAFETY: `obj.as_ptr()` is a valid Python object pointer owned by `obj`.
-    if unsafe { pyo3::ffi::PyObject_CheckBuffer(obj.as_ptr()) } != 0 {
+    if supports_buffer(obj) {
         if obj.is_instance_of::<PyMemoryView>()
             && obj
                 .getattr("format")?
@@ -642,7 +651,7 @@ fn adjust_with_method<'py>(
     // `MaskedArray` subclasses stay visible and `__array__` is not invoked twice.
     let converted;
     let input = if !pvalues.is_instance_of::<PyUntypedArray>()
-        && unsafe { pyo3::ffi::PyObject_CheckBuffer(pvalues.as_ptr()) } == 0
+        && !supports_buffer(pvalues)
         && pvalues.hasattr("__array__")?
     {
         converted = py
