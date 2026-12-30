@@ -110,7 +110,8 @@ fn sidak_exp_table_fast<R: RoundTarget>(p: f64, exp_f: f64) -> Option<f64> {
     // 2. `arg = exp * ln(1 - p) in [-17.7, -0.01]`.
     let arg = -(exp_f * neg_ln);
 
-    // 3. Range reduction: `arg = step * (ln(2)/64) + rem`, `|rem| <= ln(2)/128`.
+    // 3. Range reduction: `arg = step * (ln(2)/64) + rem`. Rounding `arg * INV_LN2_64`
+    //    in `f64` leaves `|rem| < ln(2)/128 + 2^-47` (still well within degree-5 accuracy).
     let step_f = (arg * INV_LN2_64 + MAGIC) - MAGIC;
     #[expect(
         clippy::cast_possible_truncation,
@@ -162,7 +163,8 @@ fn sidak_exp_table_two_float<R: RoundTarget>(p: f64, exp_f: f64) -> Option<f64> 
     let mag = TwoFloat::fast_add(mag_hi.hi(), mag_hi.lo() + exp_f * neg_ln.lo());
     let arg = -mag;
 
-    // 3. Range reduction: `arg = step * (ln(2)/64) + rem`, `|rem| <= ln(2)/128`.
+    // 3. Range reduction: `arg = step * (ln(2)/64) + rem`. Rounding `arg.hi() * INV_LN2_64`
+    //    in `f64` leaves `|rem| < ln(2)/128 + 2^-45` (still well within degree-7 accuracy).
     let step_f = (arg.hi() * INV_LN2_64 + MAGIC) - MAGIC;
     #[expect(
         clippy::cast_possible_truncation,
@@ -170,7 +172,7 @@ fn sidak_exp_table_two_float<R: RoundTarget>(p: f64, exp_f: f64) -> Option<f64> 
     )]
     let step = step_f as i32;
     let hi_sub = TwoFloat::new_sub(arg.hi(), step_f * LN2_OVER_64_HI);
-    let rem = TwoFloat::fast_add(
+    let rem = TwoFloat::new_add(
         hi_sub.hi(),
         hi_sub.lo() + (arg.lo() - step_f * LN2_OVER_64_LO),
     );
@@ -213,7 +215,7 @@ fn sidak_exp_table_two_float<R: RoundTarget>(p: f64, exp_f: f64) -> Option<f64> 
 mod tests {
     use super::{sidak_exp_table, sidak_exp_table_fast};
     use crate::algorithms::sidak::exact::sidak_exact_ziv;
-    use crate::numeric::RoundF32;
+    use crate::numeric::{RoundF32, RoundF64};
 
     #[test]
     #[expect(
@@ -261,5 +263,28 @@ mod tests {
         let got = sidak_exp_table::<RoundF32>(p, exp as f64)
             .expect("TwoFloat fallback certifies near-midpoint f32 input") as f32;
         assert_eq!(got.to_bits(), want.to_bits());
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "round certified f64 intermediate to final f32 output for comparison"
+    )]
+    fn exp_table_handles_range_reduction_half_step_boundaries_exactly() {
+        // Inputs whose `arg` lands within 1 ULP of a half-integer multiple of `ln(2)/64`,
+        // pushing `|rem|` slightly above `ln(2)/128` while staying well within Ziv margins.
+        let p32 = 1.866_487_764_345_947_7e-8_f64;
+        let exp32 = 53_673_766_usize;
+        let want32 = sidak_exact_ziv::<RoundF32>(p32, exp32) as f32;
+        let got32 = sidak_exp_table_fast::<RoundF32>(p32, exp32 as f64)
+            .expect("f32 fast path certifies half-step boundary") as f32;
+        assert_eq!(got32.to_bits(), want32.to_bits());
+
+        let p64 = 0.007_442_785_682_277_128_f64;
+        let exp64 = 137_usize;
+        let want64 = sidak_exact_ziv::<RoundF64>(p64, exp64);
+        let got64 = sidak_exp_table::<RoundF64>(p64, exp64 as f64)
+            .expect("f64 TwoFloat path certifies half-step boundary");
+        assert_eq!(got64.to_bits(), want64.to_bits());
     }
 }
