@@ -1,11 +1,11 @@
 # padjust (R)
 
 <!-- badges: start -->
-[![R-CMD-check](https://github.com/Yunuuuu/padjust/actions/workflows/r.yml/badge.svg)](https://github.com/Yunuuuu/padjust/actions/workflows/r.yml)
+[![R-CMD-check](https://github.com/WangLabCSU/padjust/actions/workflows/r.yml/badge.svg)](https://github.com/WangLabCSU/padjust/actions/workflows/r.yml)
 [![R-universe](https://yunuuuu.r-universe.dev/padjust/badges/version)](https://yunuuuu.r-universe.dev/padjust)
 [![crates.io](https://img.shields.io/crates/v/padjust.svg)](https://crates.io/crates/padjust)
 [![Project Status: Active – The project has reached a stable, usable state and is being actively developed.](https://www.repostatus.org/badges/latest/active.svg)](https://www.repostatus.org/#active)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/Yunuuuu/padjust)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/WangLabCSU/padjust)
 <!-- badges: end -->
 
 R bindings for [`padjust`](https://crates.io/crates/padjust) — fast,
@@ -28,10 +28,10 @@ Or install the development version from GitHub (requires Rust `cargo` /
 
 ```r
 # Using pak
-pak::pak("Yunuuuu/padjust/r")
+pak::pak("WangLabCSU/padjust/r")
 
 # Or using remotes
-remotes::install_github("Yunuuuu/padjust", subdir = "r")
+remotes::install_github("WangLabCSU/padjust", subdir = "r")
 ```
 
 ## Usage

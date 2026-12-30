@@ -29,8 +29,8 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Yunuuuu/padjust"
-Repository = "https://github.com/Yunuuuu/padjust"
+Homepage = "https://github.com/WangLabCSU/padjust"
+Repository = "https://github.com/WangLabCSU/padjust"
 
 [tool.maturin]
 python-source = "."

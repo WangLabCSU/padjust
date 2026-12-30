@@ -10,8 +10,8 @@ Fast, correctly rounded IEEE 754 multiple-testing p-value adjustment powered by 
 \seealso{
 Useful links:
 \itemize{
-  \item \url{https://github.com/Yunuuuu/padjust}
-  \item Report bugs at \url{https://github.com/Yunuuuu/padjust/issues}
+  \item \url{https://github.com/WangLabCSU/padjust}
+  \item Report bugs at \url{https://github.com/WangLabCSU/padjust/issues}
 }
 
 }

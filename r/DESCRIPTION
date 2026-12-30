@@ -14,8 +14,8 @@ Description: Fast, correctly rounded IEEE 754 multiple-testing p-value
     lambda, and fixed pi0), and two-stage adaptive FDR procedures (TSBH,
     TSBKY).
 License: MIT + file LICENSE
-URL: https://github.com/Yunuuuu/padjust
-BugReports: https://github.com/Yunuuuu/padjust/issues
+URL: https://github.com/WangLabCSU/padjust
+BugReports: https://github.com/WangLabCSU/padjust/issues
 SystemRequirements: Cargo (Rust's package manager), rustc >= 1.85
 ByteCompile: true
 Encoding: UTF-8
