@@ -64,7 +64,6 @@ CONFIG_ARGS=""
 TARGET=""
 TARGET_DIR=""
 PROFILE=""
-HAS_FEATURES=0
 
 prev_arg=""
 skip_next=0
@@ -130,20 +129,6 @@ for arg in "$@"; do
       prev_arg="--target-dir"
       continue
       ;;
-    -F|--features)
-      HAS_FEATURES=1
-      prev_arg="$arg"
-      ;;
-    --features=*)
-      require_value "--features" "${arg#--features=}"
-      HAS_FEATURES=1
-      ;;
-    -F*)
-      HAS_FEATURES=1
-      ;;
-    -r|--release)
-      PROFILE="release"
-      ;;
     --profile=*)
       PROFILE="${arg#--profile=}"
       require_value "--profile" "$PROFILE"
@@ -202,15 +187,6 @@ if [ -z "$PROFILE" ]; then
   fi
   append_cargo_arg "--profile"
   append_cargo_arg "$PROFILE"
-fi
-
-# Resolve default features from <PKG>_FEATURES.
-if [ "$HAS_FEATURES" -eq 0 ] && [ -n "$R_PACKAGE_NAME_UPPER" ]; then
-  eval "FEATURES=\${${R_PACKAGE_NAME_UPPER}_FEATURES:-}"
-  if [ -n "$FEATURES" ]; then
-    append_cargo_arg "--features"
-    append_cargo_arg "$FEATURES"
-  fi
 fi
 
 # Clean only the literal default rust/target directory; never delete a custom
