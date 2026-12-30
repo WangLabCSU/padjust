@@ -12,6 +12,11 @@ pub(crate) enum Error {
     #[error("array is read-only; cannot adjust in place")]
     ReadOnlyArray,
 
+    #[error(
+        "inplace=True requires an aligned, non-overlapping array with standard strided layout (up to 32 dimensions)"
+    )]
+    UnsupportedInplaceLayout,
+
     #[error("{0}")]
     Borrow(#[source] BorrowError),
 
@@ -33,11 +38,18 @@ pub(crate) enum Error {
     #[error("n exceeds platform usize::MAX")]
     NOverflow,
 
-    #[error("inplace=True requires a writable numpy.ndarray with dtype float64 or float32")]
+    #[error(
+        "inplace=True requires a writable native-endian numpy.ndarray with dtype float64 or float32"
+    )]
     InplaceUnsupportedInput,
 
     #[error("pvalues must be convertible to a float64 numpy.ndarray")]
     ExpectedFloatArray,
+
+    #[error(
+        "numpy.ma.MaskedArray is not supported; convert to float and fill masked entries with NaN (e.g. arr.astype(float).filled(np.nan))"
+    )]
+    MaskedArrayUnsupported,
 
     #[error(transparent)]
     Py(#[from] PyErr),
@@ -61,9 +73,11 @@ impl From<Error> for PyErr {
             | Error::InvalidMethodType
             | Error::InvalidNType
             | Error::InplaceUnsupportedInput
-            | Error::ExpectedFloatArray => PyTypeError::new_err(err.to_string()),
+            | Error::ExpectedFloatArray
+            | Error::MaskedArrayUnsupported => PyTypeError::new_err(err.to_string()),
             Error::Core(_)
             | Error::ReadOnlyArray
+            | Error::UnsupportedInplaceLayout
             | Error::Borrow(_)
             | Error::NegativeN
             | Error::NOverflow => PyValueError::new_err(err.to_string()),
