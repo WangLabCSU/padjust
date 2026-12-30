@@ -1,7 +1,7 @@
 //! Shared exact rational reference oracle for `f32` and `f64` rounding tests.
 
 use num_rational::BigRational;
-use num_traits::{One, ToPrimitive, Zero};
+use num_traits::{One, Zero};
 use padjust::{Method, Pi0};
 use proptest::{
     prelude::Rng,
@@ -23,58 +23,6 @@ fn exact(x: f64) -> BigRational {
 
 fn count(k: usize) -> BigRational {
     BigRational::from_integer(k.into())
-}
-
-/// Exact single IEEE 754 round-to-nearest-even conversion of a non-negative
-/// rational in `[0, 1]` to `f32` (never double-rounds through `f64`).
-#[allow(dead_code)]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    reason = "exponent and mantissa bounds are guaranteed by IEEE 754 f32"
-)]
-pub(crate) fn round_to_f32(value: &BigRational) -> f32 {
-    if value.is_zero() {
-        return 0.0;
-    }
-    let num = value.numer();
-    let den = value.denom();
-    if num >= den {
-        return 1.0;
-    }
-
-    let mut exp = (num.bits() as i64) - (den.bits() as i64);
-    let shift = (-exp) as u64;
-    if (num << shift) < *den {
-        exp -= 1;
-    }
-
-    let q_exp = (exp - 23).max(-149);
-    let scaled = num << ((-q_exp) as u64);
-    let quot = &scaled / den;
-    let rem = &scaled - &quot * den;
-    let twice_rem = &rem << 1;
-    let is_odd = quot.bit(0);
-    let round_up = twice_rem > *den || (twice_rem == *den && is_odd);
-    let mut sig = quot.to_u32().expect("f32 significand fits in u32") + u32::from(round_up);
-
-    if sig == 0 {
-        return 0.0;
-    }
-    if q_exp == -149 {
-        // Handles both subnormals (`sig < 2^23`) and carry into `f32::MIN_POSITIVE` (`sig == 2^23`).
-        return f32::from_bits(sig);
-    }
-    if sig == (1 << 24) {
-        sig >>= 1;
-        exp += 1;
-    }
-    if exp >= 0 {
-        return 1.0;
-    }
-    let biased_exp = (exp + 127) as u32;
-    f32::from_bits((biased_exp << 23) | (sig & 0x007f_ffff))
 }
 
 fn sidak(p: &BigRational, n: usize) -> BigRational {

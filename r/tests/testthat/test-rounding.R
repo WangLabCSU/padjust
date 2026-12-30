@@ -34,6 +34,17 @@ test_that("qvalue smoother resolves sub-105-bit f64 midpoint bit-for-bit", {
   expect_identical(f64_to_hex(got[1L]), "3f2ba8cd942e93d9")
 })
 
+test_that("qvalue bootstrap resolves non-degenerate f64 family bit-for-bit", {
+  p <- c(rep(0.01, 15L), 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.96)
+
+  got <- padjust(p, method = "qvalue", pi0 = "bootstrap")
+  expect_identical(f64_to_hex(got[c(1L, 16L, 25L)]), c(
+    "3f7cbe6d9601cbe7",
+    "3fb0d79435e50d7a",
+    "3fd9de95d3ce6ab6"
+  ))
+})
+
 test_that("sidak and holm-sidak preserve subnormals and tiny p-values bit-for-bit", {
   smallest <- f64_from_hex("0000000000000001")
   doubled <- f64_from_hex("0000000000000002")

@@ -273,6 +273,20 @@ def test_f32_qvalue_lambda_avoids_double_rounding():
     assert _f32_to_bits(got[0]) == 0x2440_0005
 
 
+def test_f32_qvalue_smoother_avoids_double_rounding():
+    raw = np.full(25, 0.001, dtype=np.float32)
+    raw[0] = _f32_from_bits(0x3742_8DE0)
+    raw[15:] = [0.1, 0.2, 0.2, 0.5, 0.5, 0.6, 0.6, 0.7, 0.9, 0.96]
+
+    got_copy = Method.QValue(Pi0.smoother()).adjust(raw)
+    assert got_copy.dtype == np.float32
+    assert _f32_to_bits(got_copy[0]) == 0x3924_2831
+
+    buf = raw.copy()
+    Method.QValue(Pi0.smoother()).adjust(buf, inplace=True)
+    assert _f32_to_bits(buf[0]) == 0x3924_2831
+
+
 @pytest.mark.skipif(sys.maxsize < 4_103_821_594, reason="requires 64-bit usize")
 @pytest.mark.parametrize(
     "method",
