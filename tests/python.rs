@@ -44,11 +44,12 @@ fn check_reference(package: &str, methods_per_case: usize) {
         .args(["-c", include_str!("python/reference.py"), package])
         .output()
         .expect("failed to execute Python");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "{package} reference failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "{package} reference failed: {stderr}"
     );
+    eprint!("{stderr}");
 
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 Python output");
     let mut checked = BTreeSet::new();

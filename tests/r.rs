@@ -40,14 +40,13 @@ fn live_differential_parity_with_r() {
         .args(["-e", include_str!("r/reference.R")])
         .output()
         .expect("failed to execute Rscript");
-    assert!(
-        output.status.success(),
-        "Rscript failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "Rscript failed: {stderr}");
+    eprint!("{stderr}");
 
     let stdout = String::from_utf8(output.stdout).expect("Rscript stdout is valid UTF-8");
     let mut checked_cases = 0_usize;
+    let mut grid_cases = 0_usize;
 
     for line in stdout.lines() {
         let Some(rest) = line.strip_prefix("CASE|") else {
@@ -92,16 +91,26 @@ fn live_differential_parity_with_r() {
                 );
             }
         }
+        if matches!(
+            label,
+            "qvalue-lambda05" | "qvalue-bootstrap" | "qvalue-smoother"
+        ) {
+            grid_cases += 1;
+        }
         checked_cases += 1;
     }
 
-    // Six stats methods, two Sidak methods, two fixed qvalue settings and six
-    // two-stage decisions per input. Seven inputs also support both qvalue grid
-    // estimators.
-    let per_case = 6 + 2 + 2 + 6;
+    // Six stats methods, two Sidak methods, one fixed qvalue setting and six
+    // two-stage decisions per input, plus optional qvalue estimators whenever
+    // Bioconductor qvalue accepts the draw.
+    let per_case = 6 + 2 + 1 + 6;
+    assert!(
+        grid_cases >= 20,
+        "expected at least 20 optional qvalue checks, got {grid_cases}"
+    );
     assert_eq!(
         checked_cases,
-        12 * per_case + 7 * 2,
+        12 * per_case + grid_cases,
         "unexpected case count"
     );
 }

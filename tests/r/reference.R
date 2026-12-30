@@ -1,4 +1,11 @@
-set.seed(2026)
+env_seed <- Sys.getenv("PADJUST_TEST_SEED", unset = "")
+seed <- if (nzchar(env_seed)) {
+  as.integer(env_seed)
+} else {
+  sample.int(.Machine$integer.max, 1L)
+}
+set.seed(seed)
+message(sprintf("PADJUST_TEST_SEED=%d", seed))
 cases <- list(
   list(name = "uniform_50", p = runif(50), n = 50),
   list(name = "uniform_50_padded", p = runif(50), n = 120),
@@ -39,12 +46,25 @@ for (case in cases) {
     refs[[sprintf("tsbky@%.17g", alpha)]] <- rejected
   }
 
-  refs[["qvalue-lambda05"]] <- qvalue::qvalue(padded, lambda = 0.5, lfdr.out = FALSE)$qvalues
   refs[["qvalue-fixed06"]] <- qvalue::qvalue(padded, pi0 = 0.6, lfdr.out = FALSE)$qvalues
-  # qvalue requires observations in the last grid interval.
+  # Bioconductor qvalue errors when estimated pi0 <= 0 (e.g. skewed beta draws
+  # with no values >= 0.5 or spline dipping below 0) or when max(p) < 0.95.
+  try_qvalue <- function(...) {
+    tryCatch(qvalue::qvalue(..., lfdr.out = FALSE)$qvalues, error = function(e) NULL)
+  }
+  lam05 <- try_qvalue(padded, lambda = 0.5)
+  if (!is.null(lam05)) {
+    refs[["qvalue-lambda05"]] <- lam05
+  }
   if (max(padded) >= 0.95) {
-    refs[["qvalue-bootstrap"]] <- qvalue::qvalue(padded, pi0.method = "bootstrap", lfdr.out = FALSE)$qvalues
-    refs[["qvalue-smoother"]] <- qvalue::qvalue(padded, pi0.method = "smoother", lfdr.out = FALSE)$qvalues
+    boot <- try_qvalue(padded, pi0.method = "bootstrap")
+    if (!is.null(boot)) {
+      refs[["qvalue-bootstrap"]] <- boot
+    }
+    sm <- try_qvalue(padded, pi0.method = "smoother")
+    if (!is.null(sm)) {
+      refs[["qvalue-smoother"]] <- sm
+    }
   }
 
   input <- paste(sprintf("%.17g", case$p), collapse = ",")

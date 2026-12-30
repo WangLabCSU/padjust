@@ -1,5 +1,7 @@
 """Generate live reference rows for the Rust differential tests."""
 
+import os
+import random
 import sys
 
 import numpy as np
@@ -38,7 +40,10 @@ def csv(values):
     return ",".join(format(x, ".17g") for x in values)
 
 
-rng = np.random.default_rng(2026)
+env_seed = os.environ.get("PADJUST_TEST_SEED")
+seed = int(env_seed) if env_seed is not None else random.SystemRandom().getrandbits(64)
+print(f"PADJUST_TEST_SEED={seed}", file=sys.stderr)
+rng = np.random.default_rng(seed)
 cases = [
     ("uniform", rng.random(100), 100),
     ("mixture", np.r_[rng.beta(0.2, 5, 120), rng.random(180)], 300),
