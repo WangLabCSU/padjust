@@ -2,7 +2,7 @@
 
 <!-- badges: start -->
 [![R-CMD-check](https://github.com/WangLabCSU/padjust/actions/workflows/r.yml/badge.svg)](https://github.com/WangLabCSU/padjust/actions/workflows/r.yml)
-[![R-universe](https://yunuuuu.r-universe.dev/padjust/badges/version)](https://yunuuuu.r-universe.dev/padjust)
+[![R-universe](https://wanglabcsu.r-universe.dev/padjust/badges/version)](https://wanglabcsu.r-universe.dev/padjust)
 [![crates.io](https://img.shields.io/crates/v/padjust.svg)](https://crates.io/crates/padjust)
 [![Project Status: Active – The project has reached a stable, usable state and is being actively developed.](https://www.repostatus.org/badges/latest/active.svg)](https://www.repostatus.org/#active)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/WangLabCSU/padjust)
@@ -13,13 +13,13 @@ correctly rounded IEEE 754 multiple-testing p-value adjustment powered by Rust.
 
 ## Installation
 
-Install prebuilt binaries from [R-universe](https://yunuuuu.r-universe.dev)
+Install prebuilt binaries from [R-universe](https://wanglabcsu.r-universe.dev)
 (no Rust toolchain required):
 
 ```r
 install.packages(
   "padjust",
-  repos = c("https://yunuuuu.r-universe.dev", "https://cloud.r-project.org")
+  repos = c("https://wanglabcsu.r-universe.dev", "https://cloud.r-project.org")
 )
 ```
 
